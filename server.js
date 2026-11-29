@@ -117,6 +117,11 @@ function parseAngle(value) {
 let servoX = null;
 let servoY = null;
 
+// Y servosu bunun altına inemiyor (alttaki motor engelliyor). Web ve mobil
+// uygulamalar da bu sınırı uyguluyor; burada son bir güvence olarak tutuluyor:
+// eski / hatalı bir istemci daha düşük açı gönderse de servo motora çarpmaz.
+const SERVO_MIN_Y = Number(process.env.SERVO_MIN_Y ?? 40);
+
 function handleAngles(data) {
   const x = parseAngle(data?.x ?? data?.X);
   const y = parseAngle(data?.y ?? data?.Y);
@@ -127,7 +132,7 @@ function handleAngles(data) {
   }
 
   const finalX = 180 - x;
-  const finalY = y;
+  const finalY = Math.max(SERVO_MIN_Y, y);
 
   if (finalX === target.x && finalY === target.y) {
     return;
