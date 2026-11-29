@@ -159,6 +159,11 @@ const SMOOTH_TICK_MS = 5;
 // 0 verilirse yumuşatma kapanır, açı geldiği an yazılır.
 const SMOOTH_TAU_MS = Number(process.env.SERVO_SMOOTH_MS ?? 25);
 const SETTLE_DEG = 0.02;
+// Pan (X) servosu bütün tilt düzeneğini taşıdığı için yük altında 1°'lik
+// adımlarda takılıp 2°'lik sıçramalarla gidiyor (ölü bölge). Hareket sürerken
+// komuta hedef yönünde bu kadar öncü pay eklenir, servo her adımda hemen
+// kıpırdar; hedefe varınca pay kalkar. 0 yazılırsa kapanır.
+const KICK_X_DEG = Number(process.env.SERVO_KICK_X_DEG ?? 0.5);
 
 const target = { x: null, y: null };
 const current = { x: null, y: null };
@@ -173,7 +178,9 @@ function approach(from, to, alpha) {
 
 function writeServos() {
   try {
-    setServo(servoX, current.x);
+    const kick =
+      current.x === target.x ? 0 : Math.sign(target.x - current.x) * KICK_X_DEG;
+    setServo(servoX, Math.min(180, Math.max(0, current.x + kick)));
     setServo(servoY, current.y);
   } catch (error) {
     console.error("PWM yazma hatası:", error.message);
