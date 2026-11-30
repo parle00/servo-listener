@@ -1,8 +1,8 @@
 // Giriş noktası (PM2: servo-listener).
 //
 // REMOTE (varsayılan): servo <- SignalR (ReceiveAngles), kamera -> VDO.Ninja
-// LOCAL             : servo <- UDP (192.168.1.1:5001), kamera -> RTP/UDP
-// Yerel HTTP API     : http://192.168.1.1:8080 (mod seçimi, oturum, kamera)
+// LOCAL             : servo + kamera -> yerel WebRTC (werift), internetsiz
+// Yerel HTTP API     : http://192.168.1.1:8080 (eşleştirme ve WebRTC signaling)
 //
 // Bileşenler services/ altında; ayrıntılar README.md ve docs/ içinde.
 

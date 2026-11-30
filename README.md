@@ -4,132 +4,118 @@ Rascal cihazında (Raspberry Pi 4, Ubuntu Server, PM2 adı `servo-listener`) ça
 
 ## Çalışma modları
 
-| Mod | Servo kontrolü | Kamera | İnternet |
+| Mod | Servo | Kamera | İnternet |
 |---|---|---|---|
-| **REMOTE** (varsayılan) | SignalR `ReceiveAngles` (`socket.rascal.com.tr`) | VDO.Ninja / WebRTC | Gerekli |
-| **LOCAL** | UDP, `192.168.1.1:5001` (HMAC ile doğrulanmış JSON) | RTP/UDP H.264, istemciye unicast | Gerekmez |
+| **REMOTE** (varsayılan) | SignalR `ReceiveAngles` (`socket.rascal.com.tr`) | VDO.Ninja / WebRTC (`camera.js`) | Gerekli |
+| **LOCAL** | WebRTC DataChannel | WebRTC H.264 | Gerekmez |
 
-- Açılış modu `CONNECTION_MODE` ile belirlenir (varsayılan `REMOTE`). Yeni ayarlar hiç kullanılmazsa cihaz eskisi gibi çalışır.
-- İstemci, Rascal-Device Wi-Fi ağına bağlanıp yerel HTTP API ile (`http://192.168.1.1:8080`) bir oturum açar ve `LOCAL` moda geçer. Oturum kapandığında (ya da heartbeat kesildiğinde) cihaz varsayılan moda döner.
-- Aynı anda **tek kaynak** servoları sürer: `LOCAL` modda SignalR hareketleri, `REMOTE` modda UDP hareketleri uygulanmaz.
-- Kamera aynı anda tek yöntemle kullanılır: mod değişirken önce mevcut yayın durdurulur, kameranın serbest kaldığı kontrol edilir, sonra diğer yöntem başlatılır.
-- SignalR bağlantısı yoksa (internet kesik) yerel servisler çalışmaya devam eder.
+LOCAL modun nasıl çalıştığı:
 
-Yerel protokolün tamamı (endpoint'ler, imza biçimi, UDP paketi, SDP): **[docs/LOCAL-PROTOCOL.md](docs/LOCAL-PROTOCOL.md)**
-Raspberry Pi'ye kurulum adımları: **[docs/RASPBERRY-PI-DEPLOYMENT.md](docs/RASPBERRY-PI-DEPLOYMENT.md)**
+- İstemci, cihazın Wi-Fi ağı üzerinden **tek bir yerel WebRTC bağlantısı** kurar. Görüntü, servo komutları ve kontrol mesajları bu bağlantıdan geçer. Signaling `http://192.168.1.1:8080` adresindeki yerel HTTP API ile yapılır.
+- STUN, TURN veya harici bir sunucu gerekmez.
+- Yerel oturum açılınca cihaz LOCAL moda geçer: VDO.Ninja durur, SignalR hareketleri yok sayılır. Oturum bitince (çıkış, bağlantı kopması ya da 3 sn heartbeat yokluğu) servolar son konumunda kalır ve cihaz `CONNECTION_MODE`'a döner.
+- Aynı anda yalnızca **tek kaynak** servoları sürer, kamera da aynı anda tek yöntemle kullanılır.
 
-## Başlatma
+Mobil entegrasyon protokolü (React Native örneği ve test vektörleri dahil): **[docs/LOCAL-PROTOCOL.md](docs/LOCAL-PROTOCOL.md)**
+Raspberry Pi kurulum ve test adımları: **[docs/RASPBERRY-PI-DEPLOYMENT.md](docs/RASPBERRY-PI-DEPLOYMENT.md)**
 
-```bash
-npm install            # yeni bağımlılık yok; mevcut node_modules yeterli
-node server.js         # ya da: pm2 start server.js --name servo-listener
-```
-
-Mevcut PM2 kurulumu aynen geçerlidir: `pm2 restart servo-listener`.
-
-Testler (donanım gerektirmez; PWM, SignalR, FFmpeg ve VDO.Ninja sahteleriyle):
+## Başlatma ve test
 
 ```bash
-npm test
+npm install
+node server.js         # ya da: pm2 restart servo-listener --update-env
+npm test               # donanım gerektirmez; FFmpeg varsa gerçek kodlama testi de çalışır
 ```
 
-Yerel mod için referans istemci / test aracı:
+Referans istemci (bilgisayardan, cihazın Wi-Fi ağındayken):
 
 ```bash
-LOCAL_PAIRING_KEY=$(cat pairing.key) node tools/local-client.js --host 192.168.1.1 info
-LOCAL_PAIRING_KEY=$(cat pairing.key) node tools/local-client.js --host 192.168.1.1 sweep --seconds 10
-LOCAL_PAIRING_KEY=$(cat pairing.key) node tools/local-client.js --host 192.168.1.1 camera --seconds 60
+node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key sweep --seconds 10
+node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key camera --sweep --seconds 30
+node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key view     # tarayıcı izleyici: http://127.0.0.1:8090
 ```
+
+## Mimari
+
+```
+REMOTE:  SignalR ──► servo.applyAngles("signalr") ──► donanım PWM (GPIO12/13)
+         camera.js (alt süreç): FFmpeg ─RTP─► werift ─WebRTC─► VDO.Ninja
+
+LOCAL:   HTTP (challenge / start / answer, HMAC) ─► local-session.js
+         werift RTCPeerConnection ──┬─ video:   local-camera.js: FFmpeg libx264 ─RTP(127.0.0.1)─► izi
+                                    ├─ "servo":   DataChannel ─► servo.applyAngles("local")
+                                    └─ "control": DataChannel (heartbeat, kamera ayarı, durum, bye)
+```
+
+```
+server.js                    giriş noktası (PM2), sinyal / kapanış yönetimi
+config.js                    ortam değişkenleri
+camera.js                    REMOTE: VDO.Ninja / WebRTC yayını (alt süreç) — değişmedi
+services/
+  app.js                     bileşenleri birleştirir
+  servo.service.js           donanım PWM + merkezi hareket fonksiyonu (applyAngles)
+  signalr.service.js         SignalR istemcisi (REMOTE)
+  remote-camera.service.js   camera.js alt sürecini başlatır / durdurur
+  connection.service.js      mod geçişi ve kamera sahipliği
+  device-resource.js         /dev/video0'ı tutan süreçleri bulur (sonlandırmaz)
+  local-api.service.js       yerel HTTP API (yalnızca bilgi + signaling)
+  local-session.js           eşleştirme, yerel WebRTC bağlantısı, DataChannel'lar, heartbeat
+  local-camera.js            FFmpeg (libx264) -> werift video izi
+  protocol.js                HMAC metinleri (cihaz ve istemci ortak)
+tools/local-client.js        referans istemci (werift) ve test aracı
+tools/viewer.html            tarayıcı izleyici (gecikme ölçümü için ms saati)
+test/                        node:test testleri
+```
+
+### Kullanılan açık kaynak paketler
+
+| Paket | Lisans | Kullanım |
+|---|---|---|
+| [werift](https://github.com/shinyoshiaki/werift-webrtc) 0.28 | MIT | WebRTC: ICE, DTLS, SRTP, SCTP DataChannel, RTCP/NACK (saf TypeScript, native derleme yok, Node ≥ 22). REMOTE (`camera.js`) zaten kullanıyordu. |
+| [@microsoft/signalr](https://github.com/dotnet/aspnetcore) | MIT | REMOTE servo kontrolü (değişmedi) |
+| [ws](https://github.com/websockets/ws) | MIT | VDO.Ninja signaling (`camera.js`, değişmedi) |
+| [dotenv](https://github.com/motdotla/dotenv) | BSD-2-Clause | `.env` |
+| FFmpeg (sistem paketi) | LGPL/GPL | H.264 kodlama (libx264) |
+
+werift'in alt bağımlılıkları arasında `mediabunny` (MPL-2.0, dosya bazlı zayıf copyleft) bulunur; değiştirilmeden kullanıldığı için ek yükümlülük doğurmaz. Diğer tüm alt bağımlılıklar MIT, ISC, BSD veya Apache lisanslıdır. Hiçbir pakette kurulum betiği yoktur.
+
+HTTP API ve HMAC için Node.js'in yerleşik `node:http` ve `node:crypto` modülleri yeterlidir; ek paket kullanılmaz.
 
 ## Portlar
 
-| Port | Protokol | Yön | Kullanım |
-|---|---|---|---|
-| 8080 | TCP (HTTP) | istemci → cihaz `192.168.1.1` | Yerel API |
-| 5001 | UDP | istemci → cihaz `192.168.1.1` | Servo komutları |
-| 5000 | UDP (RTP) | cihaz → **istemci** | H.264 video (istemci dinler) |
-| RTP portu + 1 (5001) | UDP (RTCP) | cihaz → **istemci** | FFmpeg gönderen raporları (istemcinin portu; cihazdaki 5001 ile ilgisi yok) |
-| — | — | — | REMOTE: SignalR (WSS/HTTPS) ve VDO.Ninja (WSS + WebRTC) giden bağlantılar, değişmedi |
+| Port | Protokol | Kullanım |
+|---|---|---|
+| 8080 | TCP | Yerel API (signaling), yalnızca `192.168.1.1` |
+| rastgele (ya da `LOCAL_WEBRTC_PORT_RANGE`) | UDP | Yerel WebRTC (ICE/DTLS/SRTP), yalnızca `192.168.1.1` |
+| — | — | REMOTE: SignalR ve VDO.Ninja giden bağlantıları (değişmedi) |
 
-Yerel API ve UDP dinleyicisi varsayılan olarak **yalnızca** `192.168.1.1` (AP arayüzü) üzerinde dinler. Bu adres henüz yoksa (AP açılmadan uygulama başladıysa) uygulama çökmez; `LOCAL_BIND_RETRY_MS` aralıklarla yeniden dener.
+Yerel API, `192.168.1.1` adresi henüz yoksa (AP geç açıldıysa) çökmez; `LOCAL_BIND_RETRY_MS` aralıklarla yeniden dener.
 
-## Yapılandırma
+## Yapılandırma (`.env`)
 
-Tüm değişkenler `.env` dosyasından okunur. Yeni değişkenlerin hepsinin varsayılanı vardır; yalnızca değiştirmek istediklerinizi `.env`'e ekleyin.
-
-### Mevcut değişkenler (değişmedi)
+Mevcut değişkenler değişmedi: `SIGNALR_*`, `PWM_CHIP`, `SERVO_*`, `CAMERA_DEVICE` ve VDO.Ninja için `CAMERA_*`.
 
 | Değişken | Varsayılan | Açıklama |
 |---|---|---|
-| `SIGNALR_URL`, `SIGNALR_USERNAME`, `SIGNALR_PASSWORD` | — | SignalR hub ve Basic kimlik bilgileri. Artık eksik olmaları uygulamayı kapatmaz; yalnızca REMOTE servo kontrolü kapalı kalır. |
-| `PWM_CHIP` | otomatik | sysfs `pwmchipN` |
-| `SERVO_MIN_US`, `SERVO_MAX_US` | 500, 2500 | Darbe aralığı (µs) |
-| `SERVO_MIN_Y` | 40 | Y alt sınırı (°) |
-| `SERVO_SMOOTH_MS` | 25 | Yumuşatma zaman sabiti |
-| `SERVO_KICK_X_DEG` | 0.5 | X öncü payı |
-| `CAMERA_DEVICE` | `/dev/video0` | Kamera aygıtı (iki mod ortak kullanır) |
-| `CAMERA_STREAM_ID`, `CAMERA_WIDTH`, `CAMERA_HEIGHT`, `CAMERA_FPS`, `CAMERA_BITRATE`, `CAMERA_INPUT_FORMAT`, `CAMERA_PASSWORD`, `CAMERA_MAX_VIEWERS`, `CAMERA_SIGNALING_URL`, `CAMERA_TURN_*` | camera.js'teki gibi | **Yalnızca VDO.Ninja** yayını |
-
-### Yeni değişkenler
-
-| Değişken | Varsayılan | Açıklama |
-|---|---|---|
-| `CONNECTION_MODE` | `REMOTE` | Açılış / varsayılan mod: `REMOTE` veya `LOCAL` |
-| `LOCAL_REVERT_MODE_ON_SESSION_END` | `true` | Yerel oturum bitince varsayılan moda dön |
-| `LOCAL_ENABLED` | `true` | `false`: yerel API ve UDP hiç açılmaz |
-| `DEVICE_ID` | machine-id özeti | `rascal-xxxxxxxxxxxx` |
-| `DEVICE_NAME` | `Rascal-Device` | |
-| `LOCAL_API_HOST` | `192.168.1.1` | Yerel API dinleme adresi |
-| `LOCAL_API_PORT` | `8080` | |
-| `LOCAL_SERVO_UDP_HOST` | `LOCAL_API_HOST` | UDP dinleme adresi |
-| `LOCAL_SERVO_UDP_PORT` | `5001` | |
-| `LOCAL_VIDEO_RTP_PORT` | `5000` | İstemcinin varsayılan RTP portu |
-| `CONTROL_HEARTBEAT_TIMEOUT_MS` | `3000` | Heartbeat gelmezse oturum kapanır |
-| `LOCAL_UDP_MAX_PPS` | `100` | Oturum başına UDP paket/sn sınırı |
+| `CONNECTION_MODE` | `REMOTE` | Açılış modu ve yerel oturum bitince dönülecek mod |
+| `LOCAL_ENABLED` | `true` | `false`: yerel API açılmaz |
+| `DEVICE_ID` / `DEVICE_NAME` | machine-id özeti / `Rascal-Device` | |
+| `LOCAL_API_HOST` / `LOCAL_API_PORT` | `192.168.1.1` / `8080` | Yerel API; WebRTC adayları da yalnızca bu adresten üretilir |
+| `LOCAL_PAIRING_KEY_FILE` / `LOCAL_PAIRING_KEY` | — | Eşleştirme anahtarı (≥ 32 bayt hex). Yoksa yerel bağlantı kapalıdır. |
+| `CONTROL_HEARTBEAT_TIMEOUT_MS` | `3000` | Bu süre mesaj gelmezse oturum kapanır |
 | `LOCAL_BIND_RETRY_MS` | `5000` | Adres yoksa yeniden dinleme aralığı |
-| `LOCAL_PAIRING_KEY_FILE` / `LOCAL_PAIRING_KEY` | — | Eşleştirme anahtarı (≥32 bayt hex). Yoksa yerel oturum açılamaz. |
-| `CAMERA_ENCODER` | `auto` | `auto` / `h264_v4l2m2m` / `libx264` / `libopenh264` (yalnızca yerel yayın) |
-| `LOCAL_CAMERA_WIDTH`, `LOCAL_CAMERA_HEIGHT` | 1280, 720 | 1080p için 1920, 1080 |
-| `LOCAL_CAMERA_FPS` | 30 | |
-| `LOCAL_CAMERA_BITRATE` | 2500 | kbps |
-| `LOCAL_CAMERA_INPUT_FORMAT` | `mjpeg` | V4L2 giriş biçimi |
-| `LOCAL_CAMERA_GOP` | 0 | Anahtar kare aralığı (0 = FPS) |
+| `LOCAL_WEBRTC_PORT_RANGE` | — | Örn. `50000-50100`; boşsa rastgele UDP portu |
+| `LOCAL_CAMERA_WIDTH` / `HEIGHT` / `FPS` | `640` / `480` / `30` | Yerel yayın (VDO.Ninja'nın `CAMERA_*` ayarlarından bağımsız) |
+| `LOCAL_CAMERA_BITRATE` | `1500` | kbps |
+| `LOCAL_CAMERA_INPUT_FORMAT` | `yuyv422` | V4L2 giriş biçimi (720p+ için genellikle `mjpeg`) |
+| `LOCAL_CAMERA_KEYFRAME_MS` | `1000` | IDR aralığı |
 | `FFMPEG_PATH` | `ffmpeg` | |
-
-> **Neden `LOCAL_CAMERA_*`?** `CAMERA_WIDTH/HEIGHT/FPS/BITRATE` değerlerini çalışan VDO.Ninja yayını kullanıyor (örn. 640×480 @ 600 kbps). Yerel yayının 1280×720 @ 2500 kbps varsayılanı onları değiştirmesin diye ayrı değişkenler kullanıldı.
-
-> **`auto` encoder:** FFmpeg'in encoder listesi okunur; `h264_v4l2m2m` (Pi donanım kodlayıcısı) varsa önce kısa bir deneme kodlamasıyla test edilir. Çalışmazsa (ya da yayın sırasında hata verirse) `libx264`, o da yoksa `libopenh264` kullanılır. FFmpeg kurulu değilse uygulama çalışmaya devam eder; yalnızca yerel kamera `FFMPEG_NOT_FOUND` olarak raporlanır.
 
 ## Güvenlik özeti
 
-- Yerel kontrol için bant dışı paylaşılan bir **eşleştirme anahtarı** kullanılır. Anahtar ağ üzerinden hiç gönderilmez: oturum, challenge–response (HMAC-SHA256) ile açılır ve oturum anahtarı her iki tarafta HKDF ile türetilir. Cihaz da kendini istemciye kanıtlar.
-- Tüm yazma istekleri ve UDP paketleri oturum anahtarıyla imzalanır. Tekrar oynatma koruması sıra numaralarıyla sağlanır. Oturum istemci IP'sine bağlıdır ve kamera görüntüsü yalnızca o IP'ye gönderilir.
-- Kontrol trafiği şifrelenmez, kimlik doğrulanır. **RTP video şifreli değildir**; gizlilik Wi-Fi (WPA2/3) parolasına dayanır.
-- Gizli anahtarlar ve parolalar loglanmaz; API yanıtlarında yer almaz.
-- Mevcut SignalR kimlik doğrulaması (Basic) değiştirilmedi.
+- Eşleştirme anahtarı ağ üzerinden hiç gönderilmez ve loglanmaz. Oturum, challenge–response (HMAC-SHA256) ile açılır; cihaz da kendini kanıtlar.
+- WebRTC SDP'leri (DTLS parmak izleri dahil) bu HMAC'lere bağlıdır. Video SRTP ile, servo ve kontrol mesajları DTLS ile **şifreli ve kimliği doğrulanmış** olarak taşınır.
+- Tek oturum vardır; oturum ve ICE bağlantısı istemci IP'sine bağlıdır. Signaling uçları hız sınırlıdır.
+- Mevcut SignalR kimlik doğrulaması değişmedi.
 
-> ⚠️ `.env` dosyası şu anda git tarafından izleniyor ve SignalR parolasını içeriyor. `.gitignore`'a eklendi, ancak izlenen dosyalar bundan etkilenmez. Repodan çıkarılmak istenirse (`git rm --cached .env`), Pi'de `git pull` yapmadan **önce** `.env`'in yedeği alınmalıdır; aksi halde pull, Pi'deki `.env`'i siler. Parolanın git geçmişinde kaldığı da unutulmamalıdır (değiştirilmesi önerilir).
-
-## Kod yapısı
-
-```
-server.js                     giriş noktası (PM2), sinyal / kapanış yönetimi
-config.js                     ortam değişkenleri
-camera.js                     VDO.Ninja / WebRTC yayını (alt süreç) — mevcut
-services/
-  app.js                      bileşenleri birleştirir
-  servo.service.js            donanım PWM + merkezi hareket fonksiyonu (applyAngles)
-  signalr.service.js          SignalR istemcisi (REMOTE)
-  udp-servo.service.js        UDP dinleyicisi (LOCAL)
-  session.service.js          eşleştirme, oturum, heartbeat, imza doğrulama
-  connection.service.js       mod geçişi ve kamera kaynağı yönetimi
-  camera.service.js           yerel RTP/H.264 yayını (FFmpeg)
-  remote-camera.service.js    camera.js alt sürecinin başlat/durdur sarmalayıcısı
-  device-resource.js          /dev/video0'ı tutan süreçleri bulur (sonlandırmaz)
-  local-api.service.js        yerel HTTP API
-  protocol.js                 imza / anahtar türetme biçimleri
-tools/local-client.js         referans istemci ve test aracı
-test/                         node:test testleri
-```
-
-Bağımlılıklar değişmedi; yeni modüller yalnızca Node.js yerleşik modüllerini (`node:http`, `node:dgram`, `node:crypto`, `node:child_process`) kullanır. Testler `node:test` ile çalışır.
+> ⚠️ `.env` git'te izleniyor ve SignalR parolasını içeriyor. Repodan çıkarılmak istenirse (`git rm --cached .env`), Pi'de `git pull` yapmadan **önce** `.env` yedeklenmelidir. Parola git geçmişinde kaldığı için değiştirilmesi önerilir.

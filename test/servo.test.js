@@ -57,21 +57,21 @@ test("aktif olmayan kaynak servoyu süremez (iki kaynak aynı anda kontrol edeme
   servo.applyAngles({ x: 90, y: 90 }, "signalr");
   const writesBefore = pwm.writes.length;
 
-  assert.equal(servo.applyAngles({ x: 10, y: 10 }, "udp").reason, "INACTIVE_SOURCE");
+  assert.equal(servo.applyAngles({ x: 10, y: 10 }, "local").reason, "INACTIVE_SOURCE");
   assert.equal(pwm.writes.length, writesBefore);
 
-  servo.setActiveSource("udp");
+  servo.setActiveSource("local");
   assert.equal(servo.applyAngles({ x: 10, y: 100 }, "signalr").reason, "INACTIVE_SOURCE");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "udp").ok, true);
+  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "local").ok, true);
   assert.deepEqual(servo.getStatus().target, { x: 170, y: 100 });
-  assert.deepEqual(servo.getStatus().stats.inactiveSource, { udp: 1, signalr: 1 });
+  assert.deepEqual(servo.getStatus().stats.inactiveSource, { local: 1, signalr: 1 });
 });
 
 test("kaynak değişince servo son pozisyonunu korur", async () => {
   const { servo, pwm } = await makeServo();
   servo.applyAngles({ x: 60, y: 100 }, "signalr");
   const writes = pwm.writes.length;
-  servo.setActiveSource("udp");
+  servo.setActiveSource("local");
   assert.equal(pwm.writes.length, writes);
   assert.deepEqual(servo.getStatus().target, { x: 120, y: 100 });
 });
@@ -84,13 +84,13 @@ test("aynı açı tekrar yazılmaz", async () => {
   assert.equal(pwm.writes.length, writes);
 });
 
-test("UDP hareketleri tek tek loglanmaz, SignalR hareketleri önceki gibi loglanır", async () => {
+test("Yerel (DataChannel) hareketleri tek tek loglanmaz, SignalR hareketleri önceki gibi loglanır", async () => {
   const { servo, logger } = await makeServo();
   servo.applyAngles({ x: 90, y: 100 }, "signalr");
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
 
-  servo.setActiveSource("udp");
-  servo.applyAngles({ x: 80, y: 100 }, "udp", { log: false });
+  servo.setActiveSource("local");
+  servo.applyAngles({ x: 80, y: 100 }, "local", { log: false });
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
 });
 

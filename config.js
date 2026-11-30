@@ -1,19 +1,18 @@
 // Ortam değişkenlerinden (.env) uygulama yapılandırmasını okur.
 //
 // Mevcut değişkenler (SIGNALR_*, SERVO_*, PWM_CHIP, CAMERA_* ...) aynı adla ve
-// aynı varsayılanlarla okunmaya devam eder. Yerel mod için eklenen
-// değişkenler LOCAL_*, CONNECTION_MODE, CONTROL_* ve CAMERA_ENCODER'dır.
+// aynı varsayılanlarla okunmaya devam eder. Yerel mod değişkenleri:
+// CONNECTION_MODE, LOCAL_*, CONTROL_HEARTBEAT_TIMEOUT_MS.
 //
 // Not: CAMERA_WIDTH/HEIGHT/FPS/BITRATE değerlerini VDO.Ninja yayını (camera.js)
-// kullanıyor. Yerel RTP yayını bunları değiştirmemek için LOCAL_CAMERA_*
-// değişkenlerini okur (varsayılan 1280x720 @ 30 fps, 2500 kbps).
+// kullanıyor. Yerel yayın LOCAL_CAMERA_* değişkenlerini okur; varsayılanlar
+// cihazda test edilen değerlerdir (640x480 YUYV @ 30 fps, 1500 kbps).
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 
 const MODES = ["REMOTE", "LOCAL"];
-const ENCODERS = ["auto", "h264_v4l2m2m", "libx264", "libopenh264"];
 
 function int(value, fallback, min, max) {
   if (value === undefined || value === null || String(value).trim() === "") {
@@ -84,7 +83,8 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
   const apiHost = (env.LOCAL_API_HOST || "192.168.1.1").trim();
   const defaultMode = mode(env.CONNECTION_MODE, "REMOTE");
   const pairing = loadPairingKey(env, readFile);
-  const encoder = String(env.CAMERA_ENCODER || "auto").trim();
+  // "50000-50100": WebRTC UDP portlarını sabit aralıkta tut (isteğe bağlı).
+  const portRange = /^(\d{4,5})-(\d{4,5})$/.exec(String(env.LOCAL_WEBRTC_PORT_RANGE ?? "").trim());
 
   return {
     signalr: {
@@ -109,44 +109,37 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
       name: (env.DEVICE_NAME || "").trim() || "Rascal-Device",
     },
 
-    connection: {
-      defaultMode,
-      // Yerel oturum bittiğinde (stop / heartbeat zaman aşımı) varsayılan
-      // moda (CONNECTION_MODE) geri dön.
-      revertOnSessionEnd: bool(env.LOCAL_REVERT_MODE_ON_SESSION_END, true),
-    },
+    connection: { defaultMode },
 
     local: {
       enabled: bool(env.LOCAL_ENABLED, true),
       apiHost,
       apiPort: int(env.LOCAL_API_PORT, 8080, 1, 65535),
-      udpHost: (env.LOCAL_SERVO_UDP_HOST || apiHost).trim(),
-      udpPort: int(env.LOCAL_SERVO_UDP_PORT, 5001, 1, 65535),
-      videoRtpPort: int(env.LOCAL_VIDEO_RTP_PORT, 5000, 1024, 65535),
       heartbeatTimeoutMs: int(env.CONTROL_HEARTBEAT_TIMEOUT_MS, 3000, 500, 60_000),
-      udpMaxPacketsPerSec: int(env.LOCAL_UDP_MAX_PPS, 100, 10, 1000),
       bindRetryMs: int(env.LOCAL_BIND_RETRY_MS, 5000, 500, 600_000),
+      webrtcPortRange:
+        portRange && Number(portRange[1]) < Number(portRange[2]) && Number(portRange[2]) <= 65535
+          ? [Number(portRange[1]), Number(portRange[2])]
+          : undefined,
       pairingKey: pairing.key,
       pairingKeyError: pairing.error,
     },
 
     camera: {
-      // Aynı fiziksel kamera; VDO.Ninja ve yerel yayın ortak kullanır.
+      // Aynı fiziksel kamera; VDO.Ninja ve yerel yayın ortak kullanır (aynı anda değil).
       device: env.CAMERA_DEVICE || "/dev/video0",
       ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
       local: {
-        width: int(env.LOCAL_CAMERA_WIDTH, 1280, 160, 1920),
-        height: int(env.LOCAL_CAMERA_HEIGHT, 720, 120, 1080),
+        width: int(env.LOCAL_CAMERA_WIDTH, 640, 160, 1920),
+        height: int(env.LOCAL_CAMERA_HEIGHT, 480, 120, 1080),
         fps: int(env.LOCAL_CAMERA_FPS, 30, 1, 60),
-        bitrateKbps: int(env.LOCAL_CAMERA_BITRATE, 2500, 100, 20_000),
-        // 720p ve üzerinde çoğu USB kamera 30 fps'i yalnızca MJPEG ile verir.
-        inputFormat: env.LOCAL_CAMERA_INPUT_FORMAT || "mjpeg",
-        // Anahtar kare aralığı (kare). Boşsa FPS kadar (1 sn).
-        gop: int(env.LOCAL_CAMERA_GOP, 0, 0, 600),
-        encoder: ENCODERS.includes(encoder) ? encoder : "auto",
+        bitrateKbps: int(env.LOCAL_CAMERA_BITRATE, 1500, 100, 20_000),
+        inputFormat: env.LOCAL_CAMERA_INPUT_FORMAT || "yuyv422",
+        // Zaman bazlı anahtar kare (IDR) aralığı.
+        keyframeIntervalMs: int(env.LOCAL_CAMERA_KEYFRAME_MS, 1000, 100, 10_000),
       },
     },
   };
 }
 
-module.exports = { loadConfig, loadPairingKey, MODES, ENCODERS };
+module.exports = { loadConfig, loadPairingKey, MODES };

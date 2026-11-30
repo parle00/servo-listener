@@ -1,12 +1,14 @@
 // Uygulamanın bileşenlerini bir araya getirir. server.js giriş noktasıdır ve
 // yalnızca createApp().start() çağırır. Testler donanım bağımlılıklarını
 // (PWM, SignalR, FFmpeg, VDO.Ninja alt süreci) buradan sahteleriyle değiştirir.
+//
+// REMOTE: servo <- SignalR, kamera -> VDO.Ninja (camera.js, değişmedi)
+// LOCAL : servo + kamera -> tek yerel WebRTC bağlantısı (werift), signaling yerel HTTP API
 
 const { createServoController, createSysfsPwm } = require("./servo.service");
 const { createSignalRClient } = require("./signalr.service");
-const { createSessionManager } = require("./session.service");
-const { createUdpServoServer } = require("./udp-servo.service");
-const { createLocalCamera } = require("./camera.service");
+const { createLocalCamera } = require("./local-camera");
+const { createLocalSession } = require("./local-session");
 const { createRemoteCamera } = require("./remote-camera.service");
 const { createConnectionManager } = require("./connection.service");
 const { createLocalApi } = require("./local-api.service");
@@ -16,6 +18,7 @@ const pkg = require("../package.json");
 
 function createApp(config, overrides = {}) {
   const logger = overrides.logger ?? console;
+  const defaultMode = config.connection.defaultMode;
 
   const servo =
     overrides.servo ??
@@ -23,7 +26,7 @@ function createApp(config, overrides = {}) {
       pwm: overrides.pwm ?? createSysfsPwm({ chip: config.servo.chip }),
       config: config.servo,
       logger,
-      initialSource: config.connection.defaultMode === "LOCAL" ? "udp" : "signalr",
+      initialSource: defaultMode === "LOCAL" ? "local" : "signalr",
     });
 
   // SignalR LOCAL modda bağlı kalır (durum raporu için) ama hareketleri
@@ -61,8 +64,8 @@ function createApp(config, overrides = {}) {
   const remoteCamera = overrides.remoteCamera ?? createRemoteCamera({ logger });
 
   const connection = createConnectionManager({
-    initialMode: config.connection.defaultMode,
-    defaultMode: config.connection.defaultMode,
+    initialMode: defaultMode,
+    defaultMode,
     servo,
     localCamera,
     remoteCamera,
@@ -71,44 +74,24 @@ function createApp(config, overrides = {}) {
     ...(overrides.waitRelease ? { waitRelease: overrides.waitRelease } : {}),
   });
 
-  const sessions = createSessionManager({
+  let stopping = false;
+  const apiHost = config.local.apiHost;
+  const session = createLocalSession({
     pairingKey: config.local.pairingKey,
     deviceId: config.device.id,
+    camera: localCamera,
     heartbeatTimeoutMs: config.local.heartbeatTimeoutMs,
     logger,
+    // Oturum = LOCAL mod. Bitince servo son konumunda kalır, varsayılan moda dönülür.
+    onBegin: () => connection.setMode("LOCAL", { reason: "yerel oturum" }),
+    onEnd: () => (stopping ? null : connection.setMode(defaultMode, { reason: "yerel oturum sona erdi" })),
+    onMove: (angles) => servo.applyAngles(angles, "local", { log: false }),
+    iceOptions: {
+      // WebRTC yalnızca AP arayüzünden (yerel API ile aynı adres) aday üretir.
+      ...(apiHost && apiHost !== "0.0.0.0" ? { iceInterfaceAddresses: { udp4: apiHost } } : {}),
+      ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
+    },
     ...(overrides.sessionOptions ?? {}),
-  });
-
-  const udp = createUdpServoServer({
-    host: config.local.udpHost,
-    port: config.local.udpPort,
-    sessions,
-    servo,
-    getMode: () => connection.getMode(),
-    maxPacketsPerSec: config.local.udpMaxPacketsPerSec,
-    bindRetryMs: config.local.bindRetryMs,
-    logger,
-  });
-
-  // Oturum bittiğinde: servo son pozisyonda kalır, yerel kamera durur ve
-  // (ayarlıysa) varsayılan moda dönülür.
-  let stopping = false;
-  sessions.onSessionEnded(() => {
-    if (stopping) return;
-    connection
-      .stopLocalCamera()
-      .catch((error) => logger.error("[Yerel] Kamera durdurulamadı:", error.message))
-      .then(() => {
-        if (
-          config.connection.revertOnSessionEnd &&
-          connection.getMode() !== config.connection.defaultMode &&
-          !sessions.getActive()
-        ) {
-          return connection.setMode(config.connection.defaultMode, { reason: "yerel oturum sona erdi" });
-        }
-        return null;
-      })
-      .catch((error) => logger.error("[Mod] Varsayılan moda dönülemedi:", error.message));
   });
 
   function getDeviceInfo() {
@@ -117,58 +100,38 @@ function createApp(config, overrides = {}) {
       deviceName: config.device.name,
       firmwareVersion: pkg.version,
       protocol: { id: protocol.PROTOCOL_ID, version: protocol.PROTOCOL_VERSION },
-      connectionMode: connection.getMode(),
-      defaultConnectionMode: config.connection.defaultMode,
-      signalr: signalr.status(),
-      localUdp: udp.status(),
-      localApi: api.status(),
-      camera: connection.cameraSummary(),
-      session: sessions.publicStatus(),
-      ports: {
-        http: config.local.apiPort,
-        servoUdp: config.local.udpPort,
-        videoRtp: config.local.videoRtpPort,
-      },
-      supportedModes: ["REMOTE", "LOCAL"],
-      supportedTransports: {
+      transports: {
         REMOTE: { servo: "SIGNALR", video: "WEBRTC_VDO_NINJA" },
-        LOCAL: { servo: "UDP_JSON_HMAC", video: "RTP_H264_UDP" },
+        LOCAL: { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "HTTP" },
       },
+      connectionMode: connection.getMode(),
+      pairingConfigured: Boolean(config.local.pairingKey),
     };
   }
 
   async function getHealth() {
-    const caps = await localCamera.detectCapabilities();
+    const ffmpeg = await localCamera.detectFfmpeg();
     const servoStatus = servo.getStatus();
     return {
       status: servoStatus.ready ? "ok" : "degraded",
       uptimeSec: Math.round(process.uptime()),
-      connectionMode: connection.getMode(),
-      servo: { ready: servoStatus.ready, activeSource: servoStatus.activeSource },
+      connection: connection.status(),
+      servo: { ready: servoStatus.ready, activeSource: servoStatus.activeSource, target: servoStatus.target },
       signalr: signalr.status(),
       localApi: api.status(),
-      localUdp: { listening: udp.status().listening, error: udp.status().error },
-      ffmpeg: {
-        available: caps.ffmpegAvailable,
-        version: caps.version,
-        h264Encoders: caps.encoders,
-        error: caps.error,
-      },
+      session: session.publicStatus(),
+      camera: connection.cameraSummary(),
+      ffmpeg,
       pairingConfigured: Boolean(config.local.pairingKey),
     };
   }
 
   const api = createLocalApi({
-    host: config.local.apiHost,
+    host: apiHost,
     port: config.local.apiPort,
-    sessions,
-    connection,
-    servo,
-    localCamera,
+    session,
     getDeviceInfo,
     getHealth,
-    videoRtpPort: config.local.videoRtpPort,
-    udpPort: config.local.udpPort,
     bindRetryMs: config.local.bindRetryMs,
     logger,
   });
@@ -180,7 +143,7 @@ function createApp(config, overrides = {}) {
 
     if (config.local.enabled) {
       if (config.local.pairingKeyError) {
-        logger.error(`[Yerel] ${config.local.pairingKeyError} Yerel kontrol oturumu açılamaz.`);
+        logger.error(`[Yerel] ${config.local.pairingKeyError} Yerel bağlantı açılamaz.`);
       }
       await localCamera.cleanupStale?.();
     }
@@ -188,18 +151,15 @@ function createApp(config, overrides = {}) {
     connection.init();
     signalr.start();
 
-    if (config.local.enabled) {
-      api.start();
-      udp.start();
-    } else {
-      logger.log("[Yerel] LOCAL_ENABLED=false: yerel API ve UDP kapalı.");
-    }
+    if (config.local.enabled) api.start();
+    else logger.log("[Yerel] LOCAL_ENABLED=false: yerel API kapalı.");
   }
 
   async function stop() {
     stopping = true;
-    sessions.shutdown();
-    await Promise.allSettled([api.stop(), udp.stop(), connection.shutdown(), signalr.stop()]);
+    await api.stop();
+    await session.shutdown();
+    await Promise.allSettled([connection.shutdown(), signalr.stop()]);
     servo.shutdown();
   }
 
@@ -208,8 +168,7 @@ function createApp(config, overrides = {}) {
     stop,
     servo,
     signalr,
-    sessions,
-    udp,
+    session,
     api,
     connection,
     localCamera,

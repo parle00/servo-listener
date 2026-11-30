@@ -1,6 +1,6 @@
 // Servo kontrolü: donanım PWM sürücüsü + merkezi hareket fonksiyonu.
 //
-// SignalR (REMOTE) ve UDP (LOCAL) aynı applyAngles() fonksiyonunu kullanır.
+// SignalR (REMOTE) ve yerel WebRTC DataChannel (LOCAL) aynı applyAngles() fonksiyonunu kullanır.
 // Aynı anda yalnızca bir kaynak (activeSource) servoları sürebilir; diğer
 // kaynaktan gelen komutlar uygulanmaz.
 //
@@ -18,7 +18,7 @@ const path = require("node:path");
 const PWM_PERIOD_NS = 20_000_000; // 50 Hz
 const PWM_SYSFS = "/sys/class/pwm";
 
-const SOURCES = ["signalr", "udp"];
+const SOURCES = ["signalr", "local"]; // local: yerel WebRTC DataChannel
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

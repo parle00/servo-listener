@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rascal Yerel İzleyici</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 14px system-ui, sans-serif; display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; }
+  video { width: min(960px, 100%); background: #000; }
+  #clock { font: 700 64px ui-monospace, monospace; letter-spacing: 2px; }
+  #stats { font: 13px ui-monospace, monospace; white-space: pre; }
+  button { font-size: 16px; padding: 8px 16px; }
+</style>
+</head>
+<body>
+<div>
+  <video id="video" autoplay muted playsinline></video>
+  <div><button id="connect">Bağlan</button> <span id="state">hazır</span></div>
+  <p>Ok tuşları: servo (pan/tilt). Uçtan uca gecikme: kamerayı yandaki saate tutun ve
+  ekranın tamamının fotoğrafını çekin; iki saat arasındaki fark görüntü gecikmesidir.</p>
+</div>
+<div>
+  <div id="clock">0.000</div>
+  <div id="stats"></div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+let pc, control, servo, seq = 0, pos = { x: 90, y: 110 };
+
+// Büyük ms saati (fotoğrafla gecikme ölçümü için).
+(function tick() { $("clock").textContent = (performance.now() / 1000).toFixed(3); requestAnimationFrame(tick); })();
+
+$("connect").onclick = async () => {
+  $("connect").disabled = true;
+  $("state").textContent = "bağlanıyor...";
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] }); // internetsiz: yalnızca yerel ağ
+    pc.ontrack = (e) => {
+      // Düşük gecikme: oynatıcı tamponunu olabildiğince küçük tut.
+      if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0;
+      $("video").srcObject = new MediaStream([e.track]);
+    };
+    pc.ondatachannel = (e) => {
+      if (e.channel.label === "control") {
+        control = e.channel;
+        control.onopen = () => setInterval(() => control.readyState === "open" && control.send('{"t":"hb"}'), 1000);
+      } else if (e.channel.label === "servo") {
+        servo = e.channel;
+      }
+    };
+    pc.onconnectionstatechange = () => ($("state").textContent = pc.connectionState);
+
+    const start = await (await fetch("/start", { method: "POST" })).json();
+    if (start.error) throw new Error(start.error);
+    await pc.setRemoteDescription(start.offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    if (pc.iceGatheringState !== "complete") {
+      await new Promise((r) => pc.addEventListener("icegatheringstatechange", () => pc.iceGatheringState === "complete" && r()));
+    }
+    const answer = await (await fetch("/answer", { method: "POST", body: JSON.stringify({ sdp: pc.localDescription.sdp }) })).json();
+    if (answer.error) throw new Error(answer.error);
+    setInterval(showStats, 1000);
+  } catch (error) {
+    $("state").textContent = "hata: " + error.message;
+    $("connect").disabled = false;
+  }
+};
+
+document.addEventListener("keydown", (e) => {
+  const step = { ArrowLeft: [-3, 0], ArrowRight: [3, 0], ArrowUp: [0, 3], ArrowDown: [0, -3] }[e.key];
+  if (!step || servo?.readyState !== "open") return;
+  e.preventDefault();
+  pos.x = Math.min(180, Math.max(0, pos.x + step[0]));
+  pos.y = Math.min(180, Math.max(0, pos.y + step[1]));
+  servo.send(JSON.stringify({ t: "move", seq: ++seq, x: pos.x, y: pos.y }));
+});
+
+async function showStats() {
+  const report = await pc.getStats();
+  let video, pair;
+  report.forEach((s) => {
+    if (s.type === "inbound-rtp" && s.kind === "video") video = s;
+    if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s;
+  });
+  if (!video) return;
+  const jitterMs = video.jitterBufferEmittedCount ? (1000 * video.jitterBufferDelay) / video.jitterBufferEmittedCount : 0;
+  $("stats").textContent = [
+    `fps            ${video.framesPerSecond ?? "-"}`,
+    `çözülen kare   ${video.framesDecoded}`,
+    `atılan kare    ${video.framesDropped ?? "-"}`,
+    `donma          ${video.freezeCount ?? "-"}`,
+    `kayıp paket    ${video.packetsLost}`,
+    `jitter tamponu ${jitterMs.toFixed(1)} ms (ort.)`,
+    `ağ RTT         ${pair?.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000).toFixed(1) + " ms" : "-"}`,
+    `çözünürlük     ${video.frameWidth ?? "-"}x${video.frameHeight ?? "-"}`,
+    "",
+    "Not: bunlar alıcı istatistikleridir; uçtan uca",
+    "gecikme yalnızca saat fotoğrafıyla ölçülür.",
+  ].join("\n");
+}
+</script>
+</body>
+</html>

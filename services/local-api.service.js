@@ -1,20 +1,20 @@
-// Yerel HTTP API (node:http, ek bağımlılık yok).
+// Yerel HTTP API (node:http, ek bağımlılık yok) — yalnızca bilgi ve WebRTC signaling.
 //
 // Varsayılan: http://192.168.1.1:8080 — yalnızca AP adresinde dinler.
-// Endpoint'ler ve imza biçimi: docs/LOCAL-PROTOCOL.md
-//
-// Kimlik doğrulama:
-// - Herkese açık: cihaz bilgisi, sağlık, mod/kamera/servo durumu, challenge.
-// - /api/session/start: eşleştirme anahtarıyla üretilmiş HMAC kanıtı.
-// - Diğer tüm yazma işlemleri ve SDP: oturum anahtarıyla imzalı istek
-//   (X-Rascal-Session, X-Rascal-Seq, X-Rascal-Signature). Hiçbir sır HTTP
-//   üzerinden gönderilmez.
+//   GET  /api/device/info       cihaz kimliği, protokol (herkese açık)
+//   GET  /api/device/health     durum (herkese açık; sır içermez)
+//   POST /api/session/challenge tek kullanımlık nonce
+//   POST /api/session/start     HMAC kanıtı -> WebRTC offer (cihaz kanıtıyla)
+//   POST /api/session/answer    HMAC'li WebRTC answer
+// Servo, kamera ayarları ve oturum kapatma WebRTC DataChannel üzerinden yapılır
+// (DTLS ile şifreli). Hiçbir sır HTTP üzerinden gönderilmez.
+// Ayrıntılar: docs/LOCAL-PROTOCOL.md
 
 const http = require("node:http");
-const protocol = require("./protocol");
-const { normalizeIp } = require("./session.service");
+const { normalizeIp } = require("./local-session");
 
-const MAX_BODY_BYTES = 4096;
+// SDP'ler JSON içinde taşınır (tipik 1-6 KB).
+const MAX_BODY_BYTES = 32 * 1024;
 
 class ApiError extends Error {
   constructor(code, status, message, details) {
@@ -46,14 +46,9 @@ function createRateLimiter({ ratePerSec, burst, maxKeys = 256, now }) {
 function createLocalApi({
   host,
   port,
-  sessions,
-  connection,
-  servo,
-  localCamera,
+  session,
   getDeviceInfo,
   getHealth,
-  videoRtpPort,
-  udpPort,
   bindRetryMs = 5000,
   logger = console,
   now = () => performance.now(),
@@ -67,110 +62,23 @@ function createLocalApi({
   let boundPort = null;
 
   const generalLimit = createRateLimiter({ ratePerSec: 20, burst: 40, now });
-  // challenge + session/start: kaba kuvvet ve gereksiz yükü sınırla.
+  // challenge / start / answer: kaba kuvvet ve gereksiz yükü sınırla.
   const authLimit = createRateLimiter({ ratePerSec: 10 / 60, burst: 10, now });
 
-  // ------------------------------------------------------------------ rotalar
-
   const routes = {
-    "GET /api/device/info": { auth: "none", handler: () => getDeviceInfo() },
-    "GET /api/device/health": { auth: "none", handler: () => getHealth() },
-
-    "POST /api/session/challenge": {
-      auth: "none",
-      limit: "auth",
-      handler: ({ ip }) => sessions.createChallenge(ip),
-    },
-    "POST /api/session/start": {
-      auth: "none",
-      limit: "auth",
-      handler: ({ ip, body }) => ({
-        ...sessions.startSession(body, ip),
-        udp: { port: udpPort },
-        video: { defaultPort: videoRtpPort },
-        mode: connection.getMode(),
-      }),
-    },
-    "POST /api/session/heartbeat": {
-      auth: "session",
-      handler: ({ session }) => ({ ...sessions.heartbeat(session), mode: connection.getMode() }),
-    },
-    "POST /api/session/stop": {
-      auth: "session",
-      handler: ({ session }) => {
-        sessions.stopSession(session, "istemci kapattı");
-        return { ok: true };
-      },
-    },
-
-    "GET /api/connection/mode": { auth: "none", handler: () => connection.status() },
-    "PUT /api/connection/mode": {
-      auth: "session",
-      handler: async ({ body }) => {
-        const mode = typeof body?.mode === "string" ? body.mode.toUpperCase() : null;
-        if (mode !== "LOCAL" && mode !== "REMOTE") {
-          throw new ApiError("BAD_REQUEST", 400, "mode REMOTE veya LOCAL olmalı.");
-        }
-        const result = await connection.setMode(mode, { reason: "yerel istemci" });
-        return { ...connection.status(), changed: result.changed, camera: result.camera };
-      },
-    },
-
-    "POST /api/camera/start": {
-      auth: "session",
-      handler: async ({ session, body, localAddress }) => {
-        const rtpPort = body?.port ?? videoRtpPort;
-        if (!Number.isInteger(rtpPort) || rtpPort < 1024 || rtpPort > 65535) {
-          throw new ApiError("BAD_REQUEST", 400, "port 1024-65535 arasında tam sayı olmalı.");
-        }
-        // Hedef IP her zaman doğrulanmış oturumun IP'sidir; istemci başka bir
-        // adres belirtemez.
-        const camera = await connection.startLocalCamera({ host: session.ip, port: rtpPort });
-        session.videoPort = rtpPort;
-        return {
-          camera,
-          sdp: localCamera.getSdp({ deviceIp: deviceIp(localAddress), clientIp: session.ip, port: rtpPort }),
-        };
-      },
-    },
-    "POST /api/camera/stop": {
-      auth: "session",
-      handler: async () => ({ camera: await connection.stopLocalCamera() }),
-    },
-    "GET /api/camera/status": { auth: "none", handler: () => connection.cameraSummary() },
-    "PUT /api/camera/settings": {
-      auth: "session",
-      handler: async ({ body }) => ({ camera: await connection.updateCameraSettings(body ?? {}) }),
-    },
-    "GET /api/camera/sdp": {
-      auth: "session",
-      handler: ({ session, localAddress }) => ({
-        contentType: "application/sdp",
-        raw: localCamera.getSdp({
-          deviceIp: deviceIp(localAddress),
-          clientIp: session.ip,
-          port: session.videoPort ?? videoRtpPort,
-        }),
-      }),
-    },
-
-    "GET /api/servo/status": {
-      auth: "none",
-      handler: () => ({ ...servo.getStatus(), mode: connection.getMode() }),
-    },
+    "GET /api/device/info": { handler: () => getDeviceInfo() },
+    "GET /api/device/health": { handler: () => getHealth() },
+    "POST /api/session/challenge": { limit: "auth", handler: ({ ip }) => session.createChallenge(ip) },
+    "POST /api/session/start": { limit: "auth", handler: ({ ip, body }) => session.startSession(body, ip) },
+    "POST /api/session/answer": { limit: "auth", handler: ({ ip, body }) => session.acceptAnswer(body, ip) },
   };
-
-  function deviceIp(localAddress) {
-    if (host && host !== "0.0.0.0" && host !== "::") return host;
-    return normalizeIp(localAddress) || "0.0.0.0";
-  }
 
   // ------------------------------------------------------------------ yardımcılar
 
-  function send(res, status, payload, contentType = "application/json; charset=utf-8") {
-    const body = contentType.startsWith("application/json") ? JSON.stringify(payload) : String(payload);
+  function send(res, status, payload) {
+    const body = JSON.stringify(payload);
     res.writeHead(status, {
-      "Content-Type": contentType,
+      "Content-Type": "application/json; charset=utf-8",
       "Content-Length": Buffer.byteLength(body),
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
@@ -245,29 +153,8 @@ function createLocalApi({
       throw new ApiError("RATE_LIMITED", 429, "Çok fazla istek. Biraz sonra tekrar deneyin.");
     }
 
-    const raw = await readBody(req);
-    const ctx = { req, ip, path, localAddress: req.socket.localAddress, session: null, body: null };
-
-    if (route.auth === "session") {
-      ctx.session = sessions.verifyHttp({
-        sessionId: req.headers["x-rascal-session"],
-        seq: req.headers["x-rascal-seq"],
-        signature: req.headers["x-rascal-signature"],
-        method: req.method,
-        path,
-        bodySha256: protocol.sha256Hex(raw),
-        ip,
-      });
-    }
-
-    ctx.body = parseJson(raw);
-    const result = await route.handler(ctx);
-
-    if (result && result.raw !== undefined) {
-      send(res, 200, result.raw, result.contentType);
-    } else {
-      send(res, 200, result ?? { ok: true });
-    }
+    const body = parseJson(await readBody(req));
+    send(res, 200, (await route.handler({ ip, body })) ?? { ok: true });
   }
 
   // ------------------------------------------------------------------ dinleme

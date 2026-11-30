@@ -1,7 +1,7 @@
 // Çalışma modu (REMOTE / LOCAL) ve kamera kaynağı yönetimi.
 //
-// REMOTE: servo <- SignalR, kamera -> VDO.Ninja (camera.js alt süreci)
-// LOCAL : servo <- UDP,     kamera -> RTP/UDP (FFmpeg, camera.service.js)
+// REMOTE: servo <- SignalR,                kamera -> VDO.Ninja (camera.js alt süreci)
+// LOCAL : servo <- yerel WebRTC DataChannel, kamera -> yerel WebRTC (local-camera.js)
 //
 // Servo kaynağı mod değiştiği anda değişir; iki kaynak aynı anda servoyu
 // süremez. Kamera geçişi sıralıdır: önce mevcut yayın durdurulur, kameranın
@@ -10,7 +10,7 @@
 
 const { waitForDeviceRelease } = require("./device-resource");
 
-const SERVO_SOURCE = { REMOTE: "signalr", LOCAL: "udp" };
+const SERVO_SOURCE = { REMOTE: "signalr", LOCAL: "local" };
 
 class ConnectionError extends Error {
   constructor(code, status, message, details) {
@@ -96,33 +96,11 @@ function createConnectionManager({
     });
   }
 
-  function startLocalCamera(target) {
-    return serialize(async () => {
-      if (mode !== "LOCAL") {
-        throw new ConnectionError("MODE_NOT_LOCAL", 409, "Yerel kamera yalnızca LOCAL modda başlatılabilir.");
-      }
-      if (remoteCamera.isActive()) {
-        // Normalde olmaz (LOCAL'e geçerken durduruldu); yine de güvence.
-        await remoteCamera.stop();
-        await verifyRelease();
-      }
-      return localCamera.start(target);
-    });
-  }
-
-  function stopLocalCamera() {
-    return serialize(() => localCamera.stop());
-  }
-
-  function updateCameraSettings(settings) {
-    return serialize(() => localCamera.updateSettings(settings));
-  }
-
   function cameraSummary() {
     const local = localCamera.status();
     const remote = remoteCamera.status();
     let activeTransport = "NONE";
-    if (mode === "LOCAL" && local.streaming) activeTransport = local.transport;
+    if (mode === "LOCAL" && local.streaming) activeTransport = "WEBRTC_LOCAL";
     else if (mode === "REMOTE" && remote.enabled) activeTransport = remote.transport;
 
     return {
@@ -151,9 +129,6 @@ function createConnectionManager({
     init,
     getMode: () => mode,
     setMode,
-    startLocalCamera,
-    stopLocalCamera,
-    updateCameraSettings,
     cameraSummary,
     status,
     shutdown,
