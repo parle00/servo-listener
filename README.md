@@ -22,7 +22,6 @@ Raspberry Pi'ye kurulum adımları: **[docs/RASPBERRY-PI-DEPLOYMENT.md](docs/RAS
 
 ```bash
 npm install            # yeni bağımlılık yok; mevcut node_modules yeterli
-cp .env.example .env   # yalnızca ilk kurulumda; değerleri doldurun
 node server.js         # ya da: pm2 start server.js --name servo-listener
 ```
 
@@ -56,7 +55,7 @@ Yerel API ve UDP dinleyicisi varsayılan olarak **yalnızca** `192.168.1.1` (AP 
 
 ## Yapılandırma
 
-Tüm değişkenler [.env.example](.env.example) içinde açıklamalarıyla birlikte listelenmiştir.
+Tüm değişkenler `.env` dosyasından okunur. Yeni değişkenlerin hepsinin varsayılanı vardır; yalnızca değiştirmek istediklerinizi `.env`'e ekleyin.
 
 ### Mevcut değişkenler (değişmedi)
 
