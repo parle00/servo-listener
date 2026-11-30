@@ -20,24 +20,24 @@ async function makeServo(overrides = {}) {
 test("açı eşlemesi korunur: X ters çevrilir, Y alt sınırı uygulanır", async () => {
   const { servo, pwm } = await makeServo();
 
-  servo.applyAngles({ x: 30, y: 110 }, "signalr");
+  servo.applyAngles({ x: 30, y: 110 });
   assert.equal(pwm.lastDuty(0), dutyFor(150)); // 180 - 30
   assert.equal(pwm.lastDuty(1), dutyFor(110));
 
-  servo.applyAngles({ x: 90, y: 10 }, "signalr");
+  servo.applyAngles({ x: 90, y: 10 });
   assert.equal(pwm.lastDuty(0), dutyFor(90));
   assert.equal(pwm.lastDuty(1), dutyFor(40)); // SERVO_MIN_Y
 });
 
-test("SignalR biçimleri (X/Y büyük harf, string sayı) önceki gibi kabul edilir", async () => {
+test("X/Y büyük harf ve string sayı biçimleri kabul edilir", async () => {
   const { servo } = await makeServo();
-  assert.deepEqual(servo.applyAngles({ X: "45", Y: "120" }, "signalr"), { ok: true, changed: true });
+  assert.deepEqual(servo.applyAngles({ X: "45", Y: "120" }), { ok: true, changed: true });
   assert.deepEqual(servo.getStatus().target, { x: 135, y: 120 });
 });
 
 test("sınır dışı açılar 0-180'e kırpılır (merkezi fonksiyon)", async () => {
   const { servo } = await makeServo();
-  servo.applyAngles({ x: -50, y: 500 }, "signalr");
+  servo.applyAngles({ x: -50, y: 500 });
   assert.deepEqual(servo.getStatus().target, { x: 180, y: 180 });
   assert.equal(parseAngle(Number.NaN), null);
   assert.equal(parseAngle("abc"), null);
@@ -46,59 +46,33 @@ test("sınır dışı açılar 0-180'e kırpılır (merkezi fonksiyon)", async (
 
 test("geçersiz açı reddedilir, servo hareket etmez", async () => {
   const { servo, pwm } = await makeServo();
-  const result = servo.applyAngles({ x: "abc", y: 100 }, "signalr");
+  const result = servo.applyAngles({ x: "abc", y: 100 });
   assert.deepEqual(result, { ok: false, reason: "INVALID_ANGLE" });
   assert.equal(pwm.writes.length, 0);
 });
 
-test("aktif olmayan kaynak servoyu süremez (iki kaynak aynı anda kontrol edemez)", async () => {
-  const { servo, pwm } = await makeServo();
-
-  servo.applyAngles({ x: 90, y: 90 }, "signalr");
-  const writesBefore = pwm.writes.length;
-
-  assert.equal(servo.applyAngles({ x: 10, y: 10 }, "webrtc").reason, "INACTIVE_SOURCE");
-  assert.equal(pwm.writes.length, writesBefore);
-
-  servo.setActiveSource("webrtc");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "signalr").reason, "INACTIVE_SOURCE");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "webrtc").ok, true);
-  assert.deepEqual(servo.getStatus().target, { x: 170, y: 100 });
-  assert.deepEqual(servo.getStatus().stats.inactiveSource, { webrtc: 1, signalr: 1 });
-});
-
-test("kaynak değişince servo son pozisyonunu korur", async () => {
-  const { servo, pwm } = await makeServo();
-  servo.applyAngles({ x: 60, y: 100 }, "signalr");
-  const writes = pwm.writes.length;
-  servo.setActiveSource("webrtc");
-  assert.equal(pwm.writes.length, writes);
-  assert.deepEqual(servo.getStatus().target, { x: 120, y: 100 });
-});
-
 test("aynı açı tekrar yazılmaz", async () => {
   const { servo, pwm } = await makeServo();
-  servo.applyAngles({ x: 90, y: 100 }, "signalr");
+  servo.applyAngles({ x: 90, y: 100 });
   const writes = pwm.writes.length;
-  assert.deepEqual(servo.applyAngles({ x: 90, y: 100 }, "signalr"), { ok: true, changed: false });
+  assert.deepEqual(servo.applyAngles({ x: 90, y: 100 }), { ok: true, changed: false });
   assert.equal(pwm.writes.length, writes);
 });
 
-test("Yerel (DataChannel) hareketleri tek tek loglanmaz, SignalR hareketleri önceki gibi loglanır", async () => {
+test("log: false ile hareketler tek tek loglanmaz (50 Hz DataChannel)", async () => {
   const { servo, logger } = await makeServo();
-  servo.applyAngles({ x: 90, y: 100 }, "signalr");
+  servo.applyAngles({ x: 90, y: 100 });
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
-
-  servo.setActiveSource("webrtc");
-  servo.applyAngles({ x: 80, y: 100 }, "webrtc", { log: false });
+  servo.applyAngles({ x: 80, y: 100 }, { log: false });
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
+  assert.deepEqual(servo.getStatus().target, { x: 100, y: 100 });
 });
 
 test("yumuşatma açıkken hedefe kayarak varılır (latest-value-wins)", async () => {
   const { servo, pwm } = await makeServo({ smoothMs: 10 });
-  servo.applyAngles({ x: 90, y: 90 }, "signalr"); // ilk açı doğrudan
-  servo.applyAngles({ x: 0, y: 90 }, "signalr");
-  servo.applyAngles({ x: 180, y: 90 }, "signalr"); // son komut kazanır
+  servo.applyAngles({ x: 90, y: 90 }); // ilk açı doğrudan
+  servo.applyAngles({ x: 0, y: 90 });
+  servo.applyAngles({ x: 180, y: 90 }); // son komut kazanır
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(servo.getStatus().current.x, 0);
   assert.equal(pwm.lastDuty(0), dutyFor(0));

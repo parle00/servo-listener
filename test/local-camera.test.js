@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { createLocalCamera, ffmpegArgs, validateSettings, FFMPEG_MARKER } = require("../services/local-camera");
-const { findDeviceHolders, waitForDeviceRelease } = require("../services/device-resource");
+const { findDeviceHolders } = require("../services/device-resource");
 const { createFakeSpawn, createFakeExecFile, silentLogger, waitFor } = require("./helpers");
 
 const SETTINGS = { width: 640, height: 480, fps: 30, bitrateKbps: 1500, inputFormat: "yuyv422", keyframeIntervalMs: 1000 };
@@ -56,7 +56,6 @@ test("FFmpeg argümanları: libx264 düşük gecikme, kare kopyalama yok, yerel 
   assert.match(joined, /-b:v 1500k -maxrate 1500k -bufsize 375k -g 30 -force_key_frames expr:gte\(t,n_forced\*1\)/);
   assert.ok(joined.includes(`title=${FFMPEG_MARKER}`));
   assert.equal(args.at(-1), "rtp://127.0.0.1:40000?pkt_size=1200&rtcpport=40000");
-  assert.ok(!FFMPEG_MARKER.includes("servo-listener-camera"), "VDO.Ninja işaretiyle çakışmamalı");
 });
 
 test("ayar doğrulama", () => {
@@ -221,15 +220,5 @@ test("findDeviceHolders: /proc taraması (sahte /proc)", async () => {
     holders: [],
   });
 
-  const released = await waitForDeviceRelease(device, {
-    timeoutMs: 100,
-    intervalMs: 20,
-    find: (d) => findDeviceHolders(d, opts),
-  });
-  assert.equal(released.released, false);
-
-  fs.unlinkSync(path.join(root, "proc", "100", "fd", "3"));
-  const again = await waitForDeviceRelease(device, { timeoutMs: 100, find: (d) => findDeviceHolders(d, opts) });
-  assert.equal(again.released, true);
   fs.rmSync(root, { recursive: true, force: true });
 });

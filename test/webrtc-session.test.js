@@ -219,13 +219,6 @@ test("LOCAL hiçbir koşulda STUN/TURN kullanmaz (REMOTE'ta STUN tanımlı olsa 
   await session.shutdown();
 });
 
-test("REMOTE kapalıysa (REMOTE_WEBRTC_ENABLED=false) istekler reddedilir", async () => {
-  const { session } = setup({ remote: null });
-  assert.throws(() => session.createChallenge(remotePeer()), { code: "TRANSPORT_DISABLED", status: 503 });
-  assert.equal(session.remoteEnabled(), false);
-  await session.shutdown();
-});
-
 test("REMOTE WebRTC: aynı peer bağlantısı (video + servo + control), yol bilgisi raporlanır", async () => {
   const { session, camera, events, moves } = setup();
   const peer = remotePeer();

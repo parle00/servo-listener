@@ -8,7 +8,7 @@ const { spawnSync } = require("node:child_process");
 const { loadConfig } = require("../config");
 const { createApp } = require("../services/app");
 const { connect, isKeyframeStart } = require("../tools/local-client");
-const { fakePwm, fakeSignalRModule, fakeRemoteCamera, silentLogger, waitFor } = require("./helpers");
+const { fakePwm, fakeSignalRModule, silentLogger, waitFor } = require("./helpers");
 
 const ffmpegOk = (() => {
   try {
@@ -28,9 +28,7 @@ test("gerçek FFmpeg: görüntü WebRTC ile gelir, IDR ~1 sn'de bir, ayar deği�
   const app = createApp(config, {
     logger: silentLogger(),
     pwm: fakePwm(),
-    signalRModule: fakeSignalRModule({ failStart: true }),
-    remoteCamera: fakeRemoteCamera(),
-    waitRelease: async () => ({ released: true, verified: false, holders: [] }),
+    signalRModule: fakeSignalRModule({ failStart: true }), // internet yok
     localCameraOptions: { setPriority: () => {} },
   });
   await app.start();

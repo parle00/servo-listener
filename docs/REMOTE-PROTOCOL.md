@@ -1,15 +1,13 @@
 # Rascal REMOTE WebRTC Protokolü — v1 (`rascal-remote-v1`)
 
-Bu doküman mobil uygulamanın Rascal cihazına **internet üzerinden**, VDO.Ninja olmadan, cihazın kendi WebRTC bağlantısıyla bağlanması için gereken her şeyi tanımlar.
+Bu doküman mobil uygulamanın Rascal cihazına **internet üzerinden**, cihazın kendi WebRTC bağlantısıyla bağlanması için gereken her şeyi tanımlar.
 
 Medya ve kontrol tarafı LOCAL v2 ile **aynıdır** ([LOCAL-PROTOCOL.md](LOCAL-PROTOCOL.md)): tek bir RTCPeerConnection, H.264 video ve `servo` / `control` DataChannel'ları. Yalnızca iki şey farklıdır:
 
 - **Signaling:** HTTP yerine SignalR `WebRtcHub`.
 - **ICE:** yerel host adayları yerine STUN (varsayılan Google) ve isteğe bağlı TURN.
 
-> **Durum:** Bu protokol bu Mac'te birim ve entegrasyon testleriyle doğrulandı. Gerçek Raspberry Pi, gerçek hub ve farklı internet ağları üzerinde **henüz test edilmedi**.
->
-> Cihazda `REMOTE_WEBRTC_ENABLED=true` olmadıkça devre dışıdır. Geçiş süresince eski REMOTE (SignalR `ReceiveAngles` + VDO.Ninja) aynen çalışır.
+> **Durum:** Fiziksel iPhone ile mobil veri üzerinden doğrudan P2P görüntü ve servo kontrolü doğrulandı (kullanıcı testi). Cihazın kalıcı internet bağlantı altyapısıdır.
 
 ## 1. Genel bakış
 
@@ -46,9 +44,9 @@ Hub yalnızca signaling mesajlarını taşır: challenge, teklif, yanıt, kapatm
   | ConnectToDevice(deviceId) -> devConnId  |                          |
   |-- SendSignal(devConnId, "challenge", {}) ----------------------->  |
   |<------------- "challenge" {challengeId, serverNonce, deviceId, deviceConnectionId} |
-  |-- "start" {challengeId, clientNonce, clientId, proof} ---------->  | doğrula, REMOTE_WEBRTC
-  |                                                                    | moduna geç (VDO.Ninja durur),
-  |                                                                    | kamerayı aç, ICE topla (STUN)
+  |-- "start" {challengeId, clientNonce, clientId, proof} ---------->  | doğrula, REMOTE durumuna
+  |                                                                    | geç, kamerayı aç,
+  |                                                                    | ICE topla (STUN)
   |<------------- "offer" {sessionId, offer, serverProof, heartbeatTimeoutMs} |
   |  serverProof'u doğrula, setRemoteDescription, createAnswer,        |
   |  ICE toplamanın bitmesini bekle                                    |
@@ -161,8 +159,8 @@ Kurallar:
 DataChannel mesajları, heartbeat ve kamera ayarları LOCAL ile aynıdır ([LOCAL-PROTOCOL.md §5](LOCAL-PROTOCOL.md)).
 
 - **Tek oturum:** LOCAL ve REMOTE ortak tek oturumdur. Biri açıkken diğerinin `start` isteği, doğru anahtarla bile olsa `SESSION_BUSY` alır; açık oturum kesilmez.
-- **Kontrol kaynağı:** oturum açılınca cihaz `REMOTE_WEBRTC` moduna geçer. VDO.Ninja durur ve kamera bu bağlantıya verilir (iki yayın aynı anda açık olmaz). Servo yalnızca DataChannel'dan sürülür; eski SignalR `ReceiveAngles` komutları uygulanmaz.
-- **Bitince:** servolar son konumda kalır, kamera durur, cihaz `REMOTE`'a döner (SignalR + VDO.Ninja).
+- **Durum:** oturum açılınca cihaz `REMOTE` durumuna geçer (`/api/device/info` → `state: "REMOTE"`, `connectionMode: "REMOTE_WEBRTC"`) ve ortak kamera yayınını başlatır. Servo yalnızca bu oturumun DataChannel'ından sürülür.
+- **Bitince:** servolar son konumda kalır, kamera durur, cihaz `IDLE` durumuna döner ve yeni bağlantı bekler.
 
 `session-ended.code` değerleri:
 
@@ -191,7 +189,6 @@ DataChannel mesajları, heartbeat ve kamera ayarları LOCAL ile aynıdır ([LOCA
 | `NO_SESSION` | Answer/close için uygun oturum yok |
 | `SESSION_BUSY` | Başka bir oturum (LOCAL ya da REMOTE) açık |
 | `BAD_SDP` | Answer SDP'si kullanılamadı |
-| `TRANSPORT_DISABLED` | Cihazda `REMOTE_WEBRTC_ENABLED=false` |
 | `PAIRING_NOT_CONFIGURED` | Cihazda eşleştirme anahtarı yok |
 
 ## 9. Mesaj boyutları
@@ -302,6 +299,6 @@ Bağlantı kurulduktan sonra hub bağlantısı açık tutulabilir (`session-ende
 
 1. Cihazın Wi-Fi'sindeyse ve `http://192.168.1.1:8080/api/device/info` yanıt veriyorsa: **LOCAL** (internetsiz, en düşük gecikme).
 2. Değilse ve `IsDeviceOnline(deviceId)` `true` ise: **REMOTE WebRTC** (bu doküman).
-3. Geçiş süresince her ikisi de başarısızsa: eski REMOTE (SignalR servo + VDO.Ninja).
+3. İkisi de başarısızsa cihaz çevrimdışıdır (internet yok ya da hub'a bağlı değil).
 
 Referans istemci: `node tools/local-client.js --remote --device <deviceId> camera|sweep|view|online` (bkz. [RASPBERRY-PI-DEPLOYMENT.md](RASPBERRY-PI-DEPLOYMENT.md)).

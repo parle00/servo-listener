@@ -18,7 +18,7 @@ Yerel bağlantı **tek bir WebRTC bağlantısıdır**:
 
 Signaling (teklif/yanıt alışverişi) cihazdaki yerel HTTP API ile yapılır: `http://192.168.1.1:8080`.
 
-- STUN, TURN, VDO.Ninja veya harici bir signaling sunucusu **yoktur**. İnternet gerekmez.
+- STUN, TURN veya harici bir signaling sunucusu **yoktur**. İnternet gerekmez.
 - ICE yalnızca yerel ağdaki host adaylarıyla çalışır.
 
 Cihaz tarafı [werift](https://github.com/shinyoshiaki/werift-webrtc) (MIT) ile çalışır. Mobil taraf için önerilen kütüphane [react-native-webrtc](https://github.com/react-native-webrtc/react-native-webrtc) (MIT). Ek bir UDP kütüphanesi gerekmez.
@@ -29,7 +29,7 @@ Cihaz tarafı [werift](https://github.com/shinyoshiaki/werift-webrtc) (MIT) ile 
 İstemci                                   Cihaz (192.168.1.1:8080)
   | GET  /api/device/info                  -> deviceId
   | POST /api/session/challenge            -> challengeId, serverNonce
-  | POST /api/session/start  {proof}       -> cihaz LOCAL moda geçer, kamerayı açar,
+  | POST /api/session/start  {proof}       -> cihaz LOCAL durumuna geçer, kamerayı açar,
   |                                           offer SDP + serverProof döner
   |   (serverProof'u doğrula, setRemoteDescription(offer), createAnswer)
   | POST /api/session/answer {sdp, proof}  -> ok
@@ -97,7 +97,7 @@ answerProof = HMAC("rascal-local-v2|answer|" + deviceId + "|" + sessionId + "|" 
 | Endpoint | Açıklama |
 |---|---|
 | `GET /api/device/info` | Cihaz kimliği ve protokol (herkese açık) |
-| `GET /api/device/health` | Mod, servo, SignalR, oturum, kamera, FFmpeg durumu (herkese açık; sır içermez) |
+| `GET /api/device/health` | Durum, servo, WebRtcHub, oturum, kamera, FFmpeg (herkese açık; sır içermez) |
 | `POST /api/session/challenge` | Tek kullanımlık challenge |
 | `POST /api/session/start` | Oturumu aç, WebRTC teklifini al |
 | `POST /api/session/answer` | WebRTC yanıtını gönder |
@@ -111,15 +111,24 @@ answerProof = HMAC("rascal-local-v2|answer|" + deviceId + "|" + sessionId + "|" 
   "firmwareVersion": "1.0.0",
   "protocol": { "id": "rascal-local-v2", "version": 2 },
   "transports": {
-    "REMOTE": { "servo": "SIGNALR", "video": "WEBRTC_VDO_NINJA" },
-    "LOCAL": { "servo": "WEBRTC_DATACHANNEL", "video": "WEBRTC_H264", "signaling": "HTTP" }
+    "LOCAL": { "servo": "WEBRTC_DATACHANNEL", "video": "WEBRTC_H264", "signaling": "HTTP" },
+    "REMOTE_WEBRTC": { "servo": "WEBRTC_DATACHANNEL", "video": "WEBRTC_H264", "signaling": "SIGNALR_WEBRTC_HUB", "protocol": "rascal-remote-v1" }
   },
   "connectionMode": "REMOTE",
+  "state": "IDLE",
   "pairingConfigured": true
 }
 ```
 
 İstemci `protocol.version === 2` değilse bağlanmamalıdır.
+
+| `state` | `connectionMode` (değişmedi) | Anlamı |
+|---|---|---|
+| `IDLE` | `REMOTE` | Oturum yok, kamera kapalı; LOCAL ya da REMOTE bağlantı bekleniyor |
+| `LOCAL` | `LOCAL` | Yerel oturum açık |
+| `REMOTE` | `REMOTE_WEBRTC` | İnternet üzerinden WebRTC oturumu açık |
+
+`connectionMode` değerleri geriye uyumluluk için korunmuştur. Yeni istemciler `state` alanını kullanmalıdır.
 
 ### 3.2 `POST /api/session/challenge`
 
@@ -137,7 +146,7 @@ Gövde boştur.
 
 `clientId` şu karakterlerden oluşur: `[A-Za-z0-9._-]`, 1–64 karakter.
 
-Cihaz önce LOCAL moda geçer: VDO.Ninja yayını durur ve SignalR servo komutları yok sayılır. Ardından kamerayı açar ve teklifi üretir. Yanıt:
+Cihaz `LOCAL` durumuna geçer, ortak kamera yayınını başlatır ve teklifi üretir. Yanıt:
 
 ```json
 {
@@ -197,7 +206,7 @@ Tüm mesajlar UTF-8 JSON metindir ve en fazla 1024 bayt olabilir. Geçersiz mesa
 ```
 
 - `seq`: oturum içinde **kesin artan** tam sayıdır. Daha küçük ya da eşit `seq`'li (geç gelen) komut uygulanmaz.
-- `x`, `y`: 0–180 aralığında açılar; REMOTE moddaki SignalR `ReceiveAngles` ile aynı anlamı taşır.
+- `x`, `y`: 0–180 aralığında açılar.
   - Cihaz X'i ters çevirir ve Y alt sınırını uygular (`SERVO_MIN_Y`, varsayılan 40). Yumuşatma ve donanım PWM davranışı REMOTE ile aynıdır.
 - Önerilen hız 50 Hz'dir: hareket varken her 20 ms bir komut, hareket yokken gönderim gerekmez.
 - `{ "t": "hb" }` mesajı da kabul edilir (yalnızca canlılık).
@@ -248,8 +257,8 @@ Oturum şu durumlarda kapanır:
 Kapanınca:
 
 - Servolar **son konumunda kalır**; PWM kapatılmaz.
-- Yerel kamera durur.
-- Cihaz varsayılan moda (`CONNECTION_MODE`, normalde REMOTE) döner. SignalR ve VDO.Ninja yeniden devreye girer.
+- Kamera yayını durur.
+- Cihaz `IDLE` durumuna döner ve yeni bir LOCAL ya da REMOTE bağlantı bekler.
 
 İstemci bağlantıyı yeniden kurmak için akışı baştan (challenge) tekrarlar.
 
@@ -330,7 +339,7 @@ Android'de cihaz adresine düz HTTP için `android:usesCleartextTraffic="true"` 
 ## 8. Bağlantı modu seçimi (istemci mantığı)
 
 1. Cihazın Wi-Fi ağına bağlıysa `GET http://192.168.1.1:8080/api/device/info` dener (zaman aşımı ~1 sn). Yanıt varsa ve `protocol.version === 2` ise yerel bağlantıyı kurar.
-2. Aksi halde mevcut REMOTE akışını kullanır (SignalR + VDO.Ninja; değişmedi).
-3. Yerel oturum kapanınca cihaz kendiliğinden REMOTE'a döner; REMOTE için ayrı bir istek gerekmez.
+2. Aksi halde internet üzerinden REMOTE WebRTC bağlantısını kurar ([REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md)).
+3. Oturum kapanınca cihaz `IDLE` durumuna döner; yeni bağlantı için ayrı bir istek gerekmez.
 
 Referans uygulama: [`tools/local-client.js`](../tools/local-client.js) (Node.js + werift) ve tarayıcı izleyici [`tools/viewer.html`](../tools/viewer.html).

@@ -1,5 +1,5 @@
-// Uçtan uca: gerçek HTTP API + gerçek werift WebRTC (127.0.0.1), sahte PWM /
-// SignalR / kamera / VDO.Ninja. İstemci olarak tools/local-client.js kullanılır.
+// Uçtan uca: gerçek HTTP API + gerçek werift WebRTC (127.0.0.1) + bellek içi
+// WebRtcHub; sahte PWM ve kamera. İstemci olarak tools/local-client.js kullanılır.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -9,10 +9,10 @@ const { createApp } = require("../services/app");
 const { connect, HubSignaling } = require("../tools/local-client");
 const {
   fakePwm,
-  fakeSignalRModule,
   fakeWebrtcHubNetwork,
-  fakeRemoteCamera,
   fakeLocalCamera,
+  createFakeSpawn,
+  createFakeExecFile,
   silentLogger,
   waitFor,
   sleep,
@@ -20,15 +20,21 @@ const {
 
 const KEY_HEX = "11".repeat(32);
 const KEY = Buffer.from(KEY_HEX, "hex");
+const HUB_URL = "https://socket.example/hubs/webrtc";
+const LOOPBACK = { iceInterfaceAddresses: { udp4: "127.0.0.1" } };
+// Testlerde internet yok: STUN kullanılmaz, adaylar 127.0.0.1.
+const REMOTE_SESSION = { remote: { iceServers: [], iceOptions: LOOPBACK, connectTimeoutMs: 5000 } };
+const CLIENT_ENV = { SIGNALR_USERNAME: "u", SIGNALR_PASSWORD: "p", REMOTE_STUN_URLS: "" };
 const dutyFor = (angle) => Math.round((500 + (angle / 180) * 2000) * 1000);
 
 function testConfig(mutate = () => {}) {
   const config = loadConfig(
     {
       LOCAL_PAIRING_KEY: KEY_HEX,
-      SIGNALR_URL: "https://socket.example/hub",
+      WEBRTC_HUB_URL: HUB_URL,
       SIGNALR_USERNAME: "u",
       SIGNALR_PASSWORD: "p",
+      REMOTE_STUN_URLS: "",
       DEVICE_ID: "rascal-test",
     },
     { readFile: () => { throw new Error("yok"); } },
@@ -41,76 +47,108 @@ function testConfig(mutate = () => {}) {
   return config;
 }
 
-async function startApp({ config = testConfig(), signalROptions = { failStart: true }, signalRModule: module = null, sessionOptions } = {}) {
+async function startApp({ config = testConfig(), network = fakeWebrtcHubNetwork(), localCamera, localCameraOptions, hubOptions } = {}) {
   const pwm = fakePwm();
-  const signalRModule = module ?? fakeSignalRModule(signalROptions);
   const events = [];
-  const localCamera = fakeLocalCamera(events);
+  const camera = localCamera === undefined ? fakeLocalCamera(events) : localCamera;
   const app = createApp(config, {
     logger: silentLogger(),
     pwm,
-    signalRModule,
-    localCamera,
-    remoteCamera: fakeRemoteCamera(events),
-    waitRelease: async () => ({ released: true, verified: true, holders: [] }),
-    ...(sessionOptions ? { sessionOptions } : {}),
+    signalRModule: network,
+    ...(camera ? { localCamera: camera } : {}),
+    ...(localCameraOptions ? { localCameraOptions } : {}),
+    sessionOptions: REMOTE_SESSION,
+    hubOptions: { retryMs: 30, ...(hubOptions ?? {}) },
   });
   await app.start();
   await waitFor(() => app.api.status().listening);
   const opts = { host: "127.0.0.1", apiPort: app.api.status().port, clientId: "it-client" };
   const base = `http://127.0.0.1:${opts.apiPort}`;
-  return { app, pwm, signalRModule, events, localCamera, opts, base };
+  return { app, pwm, events, localCamera: camera, network, opts, base };
 }
 
-test("internet/SignalR yokken LOCAL akışın tamamı: WebRTC servo + görüntü + kontrol", async () => {
-  const { app, pwm, signalRModule, events, localCamera, opts, base } = await startApp();
+const remoteOpts = (clientId = "mac") => ({ remote: true, device: "rascal-test", hubUrl: HUB_URL, clientId });
+const connectRemote = (network, opts = remoteOpts(), key = KEY, extra = {}) =>
+  connect(opts, key, { signalR: network, env: CLIENT_ENV, iceOptions: LOOPBACK, ...extra });
+
+// ------------------------------------------------------------------ açılış ve LOCAL
+
+test("açılış: PWM hazır, yerel API ve hub kaydı, durum IDLE ve kamera kapalı", async () => {
+  const spawn = createFakeSpawn();
+  const { app, base, network } = await startApp({
+    localCamera: null, // gerçek kamera servisi, sahte FFmpeg
+    localCameraOptions: {
+      spawnImpl: spawn,
+      execFileImpl: createFakeExecFile(),
+      findHolders: async () => ({ supported: true, holders: [] }),
+      deviceExists: () => true,
+      setPriority: () => {},
+      stopGraceMs: 100,
+    },
+  });
+  try {
+    assert.equal(app.servo.getStatus().ready, true);
+    await waitFor(() => app.hub.status().registered);
+    assert.deepEqual(network.built[0].invocations[0], { method: "RegisterDevice", args: ["rascal-test"] });
+    assert.equal(network.built.length, 1, "tek SignalR bağlantısı: WebRtcHub (eski servo hub'ı yok)");
+
+    const info = await (await fetch(`${base}/api/device/info`)).json();
+    assert.equal(info.state, "IDLE");
+    assert.equal(info.connectionMode, "REMOTE", "mobilin gördüğü değer değişmedi");
+    assert.deepEqual(Object.keys(info.transports), ["LOCAL", "REMOTE_WEBRTC"]);
+    assert.equal(info.protocol.id, "rascal-local-v2");
+
+    // Boştayken kamera süreci yok.
+    await sleep(100);
+    assert.equal(spawn.children.length, 0, "oturum yokken FFmpeg başlatılmamalı");
+    assert.equal(app.localCamera.status().state, "idle");
+
+    // Oturum açılınca kamera başlar, kapanınca durur ve IDLE'a dönülür.
+    const link = await connect({ host: "127.0.0.1", apiPort: app.api.status().port, clientId: "c" }, KEY);
+    await waitFor(() => spawn.alive().length === 1);
+    assert.equal(app.getState(), "LOCAL");
+    await link.close();
+    await waitFor(() => app.getState() === "IDLE");
+    await waitFor(() => spawn.alive().length === 0);
+    assert.equal(app.session.publicStatus().active, false);
+    assert.equal(app.localCamera.status().state, "idle");
+  } finally {
+    await app.stop();
+  }
+  assert.equal(spawn.alive().length, 0);
+});
+
+test("LOCAL akışın tamamı: WebRTC servo + görüntü + kontrol; bitince IDLE, servo yerinde", async () => {
+  const { app, pwm, events, localCamera, opts, base } = await startApp();
   let link;
   try {
-    const info = await (await fetch(`${base}/api/device/info`)).json();
-    assert.equal(info.deviceId, "rascal-test");
-    assert.equal(info.protocol.id, "rascal-local-v2");
-    assert.deepEqual(info.transports.LOCAL, { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "HTTP" });
-    assert.equal(info.connectionMode, "REMOTE");
     const health = await (await fetch(`${base}/api/device/health`)).json();
-    assert.equal(health.signalr.connected, false, "SignalR'a bağlanılamadı (internet yok)");
-    assert.equal(JSON.stringify(info).includes(KEY_HEX) || JSON.stringify(health).includes(KEY_HEX), false, "anahtar sızmamalı");
+    assert.equal(health.state, "IDLE");
+    assert.equal(JSON.stringify(health).includes(KEY_HEX), false, "anahtar sızmamalı");
+    assert.equal(JSON.stringify(health).includes('"p"'), false, "hub parolası sızmamalı");
 
     let rtp = 0;
     link = await connect(opts, KEY, { onRtp: () => rtp++ });
-    assert.equal(app.connection.getMode(), "LOCAL");
-    assert.ok(events.includes("remote:stop"), "VDO.Ninja durdurulmalı");
-    assert.ok(events.includes("local:start"));
+    assert.equal(app.getState(), "LOCAL");
+    assert.equal(app.getDeviceInfo().connectionMode, "LOCAL");
+    assert.deepEqual(events, ["local:start"]);
 
-    // Servo komutları DataChannel üzerinden PWM'e ulaşır.
     link.sendMove(30, 120);
     await waitFor(() => pwm.lastDuty(0) === dutyFor(150) && pwm.lastDuty(1) === dutyFor(120));
 
-    // LOCAL modda SignalR hareketi uygulanmaz.
-    signalRModule.built[0].emit("ReceiveAngles", { x: 0, y: 180 });
-    await sleep(20);
-    assert.equal(pwm.lastDuty(0), dutyFor(150));
-
-    // Görüntü WebRTC izinden gelir.
     localCamera.writeFrames(10);
     await waitFor(() => rtp >= 10);
 
-    // Kamera ayarı ve durum kontrol kanalından.
     const cam = await link.control("camera", { settings: { resolution: "720p" } });
-    assert.ok(events.some((e) => e.startsWith("local:settings:")));
     assert.equal(cam.camera.state, "running");
-    const status = await link.control("status");
-    assert.equal(status.session.state, "connected");
-    assert.equal(status.session.moves, 1);
+    assert.equal((await link.control("status")).session.moves, 1);
 
-    // Tek oturum: ikinci istemci reddedilir.
     await assert.rejects(connect({ ...opts, clientId: "second" }, KEY), /409 SESSION_BUSY/);
 
-    // Oturum kapanınca varsayılan moda (REMOTE) dönülür, servo yerinde kalır.
     await link.close();
     link = null;
-    await waitFor(() => app.connection.getMode() === "REMOTE");
-    assert.equal(events.at(-1), "remote:start");
-    assert.ok(events.includes("local:stop"));
+    await waitFor(() => app.getState() === "IDLE");
+    assert.deepEqual(events.slice(-1), ["local:stop"]);
     assert.equal(pwm.lastDuty(0), dutyFor(150));
     assert.equal(pwm.disabled.length, 0, "PWM kapatılmamalı, son pozisyon korunmalı");
   } finally {
@@ -119,24 +157,12 @@ test("internet/SignalR yokken LOCAL akışın tamamı: WebRTC servo + görüntü
   }
 });
 
-test("REMOTE modda SignalR servoyu sürer (önceki davranış)", async () => {
-  const { app, pwm, signalRModule } = await startApp({ signalROptions: {} });
-  try {
-    assert.equal(app.signalr.status().connected, true);
-    signalRModule.built[0].emit("ReceiveAngles", { x: 90, y: 110 });
-    assert.equal(pwm.lastDuty(0), dutyFor(90));
-    assert.equal(pwm.lastDuty(1), dutyFor(110));
-  } finally {
-    await app.stop();
-  }
-});
-
-test("yanlış anahtar: oturum açılmaz, mod değişmez", async () => {
+test("yanlış anahtar: oturum açılmaz, durum değişmez", async () => {
   const { app, events, opts } = await startApp();
   try {
     await assert.rejects(connect(opts, Buffer.alloc(32, 9)), /401 AUTH_FAILED/);
-    assert.equal(app.connection.getMode(), "REMOTE");
-    assert.ok(!events.includes("remote:stop"));
+    assert.equal(app.getState(), "IDLE");
+    assert.deepEqual(events, []);
   } finally {
     await app.stop();
   }
@@ -147,17 +173,10 @@ test("HTTP hata cevapları: 404, 405, 400, 413, 429", async () => {
   try {
     assert.equal((await fetch(`${base}/api/nope`)).status, 404);
     assert.equal((await fetch(`${base}/api/device/info`, { method: "DELETE" })).status, 405);
-    // Eski UDP/RTP endpoint'leri artık yok.
-    assert.equal((await fetch(`${base}/api/camera/start`, { method: "POST" })).status, 404);
-    assert.equal((await fetch(`${base}/api/connection/mode`, { method: "PUT" })).status, 404);
-
     const badJson = await fetch(`${base}/api/session/start`, { method: "POST", body: "{oops" });
     assert.equal(badJson.status, 400);
     assert.equal((await badJson.json()).error.code, "BAD_JSON");
-
-    const big = await fetch(`${base}/api/session/answer`, { method: "POST", body: "x".repeat(40_000) });
-    assert.equal(big.status, 413);
-
+    assert.equal((await fetch(`${base}/api/session/answer`, { method: "POST", body: "x".repeat(40_000) })).status, 413);
     let limited = false;
     for (let i = 0; i < 15 && !limited; i++) {
       limited = (await fetch(`${base}/api/session/challenge`, { method: "POST" })).status === 429;
@@ -168,15 +187,15 @@ test("HTTP hata cevapları: 404, 405, 400, 413, 429", async () => {
   }
 });
 
-test("heartbeat kesilirse oturum kapanır, kamera durur, REMOTE'a dönülür", async () => {
+test("heartbeat kesilirse oturum kapanır, kamera durur, IDLE", async () => {
   const config = testConfig((c) => {
     c.local.heartbeatTimeoutMs = 300;
   });
   const { app, events, opts } = await startApp({ config });
   const link = await connect(opts, KEY, { heartbeat: false });
   try {
-    assert.equal(app.connection.getMode(), "LOCAL");
-    await waitFor(() => app.connection.getMode() === "REMOTE", { timeoutMs: 3000 });
+    assert.equal(app.getState(), "LOCAL");
+    await waitFor(() => app.getState() === "IDLE", { timeoutMs: 3000 });
     assert.ok(events.includes("local:stop"));
     assert.equal(app.session.publicStatus().active, false);
   } finally {
@@ -184,6 +203,87 @@ test("heartbeat kesilirse oturum kapanır, kamera durur, REMOTE'a dönülür", a
     await app.stop();
   }
 });
+
+// ------------------------------------------------------------------ REMOTE (WebRtcHub)
+
+test("REMOTE: hub kaydı ve çevrimiçi sorgusu, P2P bağlantı, servo DataChannel'dan; bitince IDLE", async () => {
+  const { app, pwm, events, localCamera, network } = await startApp();
+  let link;
+  try {
+    await waitFor(() => app.hub.status().registered);
+    const probe = new HubSignaling(remoteOpts(), null, { signalR: network, env: CLIENT_ENV });
+    assert.equal(await probe.online(), true);
+    await probe.close();
+
+    let rtp = 0;
+    link = await connectRemote(network, remoteOpts(), KEY, { onRtp: () => rtp++ });
+    assert.equal(app.getState(), "REMOTE");
+    assert.equal(app.getDeviceInfo().connectionMode, "REMOTE_WEBRTC", "mobilin gördüğü değer değişmedi");
+    assert.deepEqual(events, ["local:start"]);
+
+    link.sendMove(20, 130);
+    await waitFor(() => pwm.lastDuty(0) === dutyFor(160) && pwm.lastDuty(1) === dutyFor(130));
+    localCamera.writeFrames(5);
+    await waitFor(() => rtp >= 5);
+    await waitFor(async () => (await link.control("status")).session.path !== null);
+    const status = await link.control("status");
+    assert.equal(status.session.transport, "REMOTE");
+    assert.equal(status.session.path.relay, false, "doğrudan (P2P)");
+
+    await link.close();
+    link = null;
+    await waitFor(() => app.getState() === "IDLE");
+    assert.deepEqual(events, ["local:start", "local:stop"]);
+    assert.equal(pwm.lastDuty(0), dutyFor(160), "servo son konumda");
+  } finally {
+    await link?.close();
+    await app.stop();
+  }
+});
+
+test("REMOTE: yanlış anahtar reddedilir; LOCAL açıkken REMOTE oturumu kesemez", async () => {
+  const { app, pwm, opts, network } = await startApp();
+  let local;
+  try {
+    await waitFor(() => app.hub.status().registered);
+    await assert.rejects(connectRemote(network, remoteOpts(), Buffer.alloc(32, 5)), /AUTH_FAILED/);
+    assert.equal(app.getState(), "IDLE");
+
+    local = await connect(opts, KEY);
+    await assert.rejects(connectRemote(network, remoteOpts("intruder")), /SESSION_BUSY/);
+    local.sendMove(100, 100);
+    await waitFor(() => pwm.lastDuty(0) === dutyFor(80));
+    assert.equal(app.getState(), "LOCAL");
+  } finally {
+    await local?.close();
+    await app.stop();
+  }
+});
+
+test("internet yokken LOCAL çalışır; internet gelince hub kendiliğinden bağlanıp kaydolur", async () => {
+  let offline = true;
+  const network = fakeWebrtcHubNetwork({ failStart: () => offline });
+  const { app, opts, pwm } = await startApp({ network });
+  let local;
+  try {
+    assert.equal(app.hub.status().connected, false);
+    local = await connect(opts, KEY);
+    local.sendMove(90, 90);
+    await waitFor(() => pwm.lastDuty(0) === dutyFor(90));
+    await local.close();
+    local = null;
+    await waitFor(() => app.getState() === "IDLE");
+
+    offline = false; // internet geri geldi
+    await waitFor(() => app.hub.status().registered, { timeoutMs: 2000 });
+    assert.equal(network.built[0].invocations.at(-1).method, "RegisterDevice");
+  } finally {
+    await local?.close();
+    await app.stop();
+  }
+});
+
+// ------------------------------------------------------------------ dayanıklılık
 
 test("AP adresi yoksa çökmez, yeniden dinlemeyi dener", async () => {
   const config = testConfig((c) => {
@@ -193,9 +293,8 @@ test("AP adresi yoksa çökmez, yeniden dinlemeyi dener", async () => {
   const app = createApp(config, {
     logger,
     pwm: fakePwm(),
-    signalRModule: fakeSignalRModule({ failStart: true }),
+    signalRModule: fakeWebrtcHubNetwork(),
     localCamera: fakeLocalCamera(),
-    remoteCamera: fakeRemoteCamera(),
   });
   try {
     await app.start();
@@ -220,9 +319,8 @@ test("AP adresi sonradan gelirse dinlemeye başlar", async () => {
   const app = createApp(config, {
     logger: silentLogger(),
     pwm: fakePwm(),
-    signalRModule: fakeSignalRModule({ failStart: true }),
+    signalRModule: fakeWebrtcHubNetwork(),
     localCamera: fakeLocalCamera(),
-    remoteCamera: fakeRemoteCamera(),
   });
   try {
     await app.start();
@@ -235,7 +333,7 @@ test("AP adresi sonradan gelirse dinlemeye başlar", async () => {
   }
 });
 
-test("kapanışta oturum ve kamera kapanır, API durur", async () => {
+test("kapanışta oturum, kamera, hub ve API kapanır", async () => {
   const { app, events, opts } = await startApp();
   const link = await connect(opts, KEY);
   await app.stop();
@@ -243,115 +341,6 @@ test("kapanışta oturum ve kamera kapanır, API durur", async () => {
   assert.ok(events.includes("local:shutdown"));
   assert.equal(app.session.publicStatus().active, false);
   assert.equal(app.api.status().listening, false);
+  assert.equal(app.hub.status().connected, false);
   await link.close();
-});
-
-// ------------------------------------------------------------------ REMOTE WebRTC (WebRtcHub)
-
-const LOOPBACK = { iceInterfaceAddresses: { udp4: "127.0.0.1" } };
-const HUB_URL = "https://socket.example/hubs/webrtc";
-// Testlerde internet yok: STUN kullanılmaz, adaylar 127.0.0.1.
-const REMOTE_SESSION = { remote: { iceServers: [], iceOptions: LOOPBACK, connectTimeoutMs: 5000 } };
-const CLIENT_ENV = { SIGNALR_USERNAME: "u", SIGNALR_PASSWORD: "p", REMOTE_STUN_URLS: "" };
-
-function remoteConfig() {
-  return testConfig((c) => {
-    c.remoteWebrtc = { enabled: true, hubUrl: HUB_URL, iceServers: [], turnConfigured: false };
-  });
-}
-
-const remoteOpts = (clientId = "mac") => ({ remote: true, device: "rascal-test", hubUrl: HUB_URL, clientId });
-
-test("REMOTE_WEBRTC varsayılan kapalı: hub bağlantısı yok, mevcut REMOTE aynen", async () => {
-  const { app, signalRModule, base } = await startApp({ signalROptions: {} });
-  try {
-    const info = await (await fetch(`${base}/api/device/info`)).json();
-    assert.equal(info.transports.REMOTE_WEBRTC, undefined);
-    const health = await (await fetch(`${base}/api/device/health`)).json();
-    assert.deepEqual(health.remoteWebrtc, { enabled: false });
-    assert.equal(signalRModule.built.length, 1, "yalnızca servo SignalR bağlantısı");
-    assert.equal(app.hub, null);
-  } finally {
-    await app.stop();
-  }
-});
-
-test("REMOTE WebRTC: hub kaydı, P2P bağlantı, servo DataChannel'dan, SignalR yok sayılır, bitince REMOTE", async () => {
-  const network = fakeWebrtcHubNetwork();
-  const { app, pwm, events, localCamera, base } = await startApp({ config: remoteConfig(), signalRModule: network, sessionOptions: REMOTE_SESSION });
-  let link;
-  try {
-    await waitFor(() => app.hub.status().registered);
-    const health = await (await fetch(`${base}/api/device/health`)).json();
-    assert.equal(health.remoteWebrtc.hub.registered, true);
-    assert.equal(JSON.stringify(health).includes("credential"), false);
-
-    const probe = new HubSignaling(remoteOpts(), null, { signalR: network, env: CLIENT_ENV });
-    assert.equal(await probe.online(), true);
-    await probe.close();
-
-    let rtp = 0;
-    link = await connect(remoteOpts(), KEY, { signalR: network, env: CLIENT_ENV, iceOptions: LOOPBACK, onRtp: () => rtp++ });
-    assert.equal(app.connection.getMode(), "REMOTE_WEBRTC");
-    assert.ok(events.includes("remote:stop"), "VDO.Ninja durdurulmalı (aynı anda iki kamera yayını yok)");
-    assert.ok(events.includes("local:start"));
-
-    link.sendMove(20, 130);
-    await waitFor(() => pwm.lastDuty(0) === dutyFor(160) && pwm.lastDuty(1) === dutyFor(130));
-    network.built[0].emit("ReceiveAngles", { x: 0, y: 180 }); // eski SignalR servo kanalı
-    await sleep(20);
-    assert.equal(pwm.lastDuty(0), dutyFor(160), "REMOTE_WEBRTC'de SignalR hareketi uygulanmaz");
-
-    localCamera.writeFrames(5);
-    await waitFor(() => rtp >= 5);
-    await waitFor(async () => (await link.control("status")).session.path !== null);
-    const status = await link.control("status");
-    assert.equal(status.session.transport, "REMOTE");
-    assert.equal(status.session.path.relay, false, "doğrudan (P2P)");
-
-    await link.close();
-    link = null;
-    await waitFor(() => app.connection.getMode() === "REMOTE");
-    assert.equal(events.at(-1), "remote:start", "VDO.Ninja geri döner");
-    assert.ok(events.includes("local:stop"));
-  } finally {
-    await link?.close();
-    await app.stop();
-  }
-});
-
-test("REMOTE: yanlış anahtar reddedilir; LOCAL açıkken REMOTE oturumu kesemez", async () => {
-  const network = fakeWebrtcHubNetwork();
-  const { app, pwm, opts } = await startApp({ config: remoteConfig(), signalRModule: network, sessionOptions: REMOTE_SESSION });
-  let local;
-  try {
-    await waitFor(() => app.hub.status().registered);
-    await assert.rejects(connect(remoteOpts(), Buffer.alloc(32, 5), { signalR: network, env: CLIENT_ENV, iceOptions: LOOPBACK }), /AUTH_FAILED/);
-    assert.equal(app.connection.getMode(), "REMOTE");
-
-    local = await connect(opts, KEY);
-    assert.equal(app.connection.getMode(), "LOCAL");
-    await assert.rejects(connect(remoteOpts("intruder"), KEY, { signalR: network, env: CLIENT_ENV, iceOptions: LOOPBACK }), /SESSION_BUSY/);
-    local.sendMove(100, 100);
-    await waitFor(() => pwm.lastDuty(0) === dutyFor(80));
-    assert.equal(app.session.publicStatus().transport, "LOCAL");
-  } finally {
-    await local?.close();
-    await app.stop();
-  }
-});
-
-test("internet yokken: WebRtcHub ve SignalR bağlanamaz, LOCAL çalışır", async () => {
-  const network = fakeWebrtcHubNetwork({ failStart: true });
-  const { app, opts, pwm } = await startApp({ config: remoteConfig(), signalRModule: network, sessionOptions: REMOTE_SESSION });
-  let local;
-  try {
-    assert.equal(app.hub.status().connected, false);
-    local = await connect(opts, KEY);
-    local.sendMove(90, 90);
-    await waitFor(() => pwm.lastDuty(0) === dutyFor(90));
-  } finally {
-    await local?.close();
-    await app.stop();
-  }
 });

@@ -9,8 +9,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 async function findDeviceHolders(
   device,
   { procRoot = "/proc", platform = process.platform, excludePids = [process.pid] } = {},
@@ -70,25 +68,4 @@ async function findDeviceHolders(
   return { supported: true, holders };
 }
 
-// Aygıt serbest kalana kadar (ya da süre dolana kadar) bekler.
-async function waitForDeviceRelease(
-  device,
-  { timeoutMs = 3000, intervalMs = 200, find = findDeviceHolders } = {},
-) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const result = await find(device);
-    if (!result.supported) {
-      return { released: null, verified: false, holders: [] };
-    }
-    if (result.holders.length === 0) {
-      return { released: true, verified: true, holders: [] };
-    }
-    if (Date.now() >= deadline) {
-      return { released: false, verified: true, holders: result.holders };
-    }
-    await sleep(intervalMs);
-  }
-}
-
-module.exports = { findDeviceHolders, waitForDeviceRelease };
+module.exports = { findDeviceHolders };

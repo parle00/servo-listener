@@ -1,27 +1,27 @@
 // Uygulamanın bileşenlerini bir araya getirir. server.js giriş noktasıdır ve
 // yalnızca createApp().start() çağırır. Testler donanım bağımlılıklarını
-// (PWM, SignalR, FFmpeg, VDO.Ninja alt süreci) buradan sahteleriyle değiştirir.
+// (PWM, SignalR, FFmpeg) buradan sahteleriyle değiştirir.
 //
-// REMOTE        : servo <- SignalR, kamera -> VDO.Ninja (camera.js, değişmedi)
-// LOCAL         : servo + kamera -> cihazın WebRTC bağlantısı (werift), signaling yerel HTTP API
-// REMOTE_WEBRTC : aynı WebRTC bağlantısı, signaling SignalR WebRtcHub, STUN/TURN
-//                 (REMOTE_WEBRTC_ENABLED=true ile; oturum yokken REMOTE sürer)
+// Tek bağlantı altyapısı: cihazın WebRTC oturumu (werift) — H.264 görüntü +
+// "servo" ve "control" DataChannel'ları. Signaling iki yoldan:
+//   LOCAL : yerel HTTP API (internetsiz, aynı Wi-Fi)
+//   REMOTE: SignalR WebRtcHub (internet; STUN, isteğe bağlı TURN)
+// Durum: IDLE (oturum yok, kamera kapalı) | LOCAL | REMOTE. Aynı anda tek oturum.
 
 const { createServoController, createSysfsPwm } = require("./servo.service");
-const { createSignalRClient } = require("./signalr.service");
 const { createLocalCamera } = require("./local-camera");
 const { createWebrtcSession } = require("./webrtc-session");
 const { createWebrtcHub } = require("./webrtc-hub.service");
-const { createRemoteCamera } = require("./remote-camera.service");
-const { createConnectionManager } = require("./connection.service");
 const { createLocalApi } = require("./local-api.service");
 const protocol = require("./protocol");
 
 const pkg = require("../package.json");
 
+// Mobil uygulamanın gördüğü connectionMode değerleri değişmedi.
+const MOBILE_CONNECTION_MODE = { IDLE: "REMOTE", LOCAL: "LOCAL", REMOTE: "REMOTE_WEBRTC" };
+
 function createApp(config, overrides = {}) {
   const logger = overrides.logger ?? console;
-  const defaultMode = config.connection.defaultMode;
 
   const servo =
     overrides.servo ??
@@ -29,31 +29,9 @@ function createApp(config, overrides = {}) {
       pwm: overrides.pwm ?? createSysfsPwm({ chip: config.servo.chip }),
       config: config.servo,
       logger,
-      initialSource: defaultMode === "LOCAL" ? "webrtc" : "signalr",
     });
 
-  // SignalR LOCAL modda bağlı kalır (durum raporu için) ama hareketleri
-  // uygulanmaz. Bunu servo.applyAngles kaynak kontrolü sağlar.
-  let ignoredSignalRLogged = false;
-  const signalr =
-    overrides.signalr ??
-    createSignalRClient({
-      ...config.signalr,
-      logger,
-      signalR: overrides.signalRModule,
-      onAngles: (data) => {
-        const result = servo.applyAngles(data, "signalr");
-        if (result.reason === "INACTIVE_SOURCE") {
-          if (!ignoredSignalRLogged) {
-            ignoredSignalRLogged = true;
-            logger.log("[Mod] WebRTC oturumu (LOCAL / REMOTE_WEBRTC) açıkken SignalR hareketleri uygulanmıyor.");
-          }
-        } else {
-          ignoredSignalRLogged = false;
-        }
-      },
-    });
-
+  // Ortak kamera servisi: yalnızca bir oturum açıkken FFmpeg çalışır.
   const localCamera =
     overrides.localCamera ??
     createLocalCamera({
@@ -64,37 +42,30 @@ function createApp(config, overrides = {}) {
       ...(overrides.localCameraOptions ?? {}),
     });
 
-  const remoteCamera = overrides.remoteCamera ?? createRemoteCamera({ logger });
+  let state = "IDLE";
+  let stateChangedAt = new Date().toISOString();
+  const setState = (next, reason) => {
+    if (next === state) return;
+    logger.log(`[Durum] ${state} -> ${next} (${reason})`);
+    state = next;
+    stateChangedAt = new Date().toISOString();
+  };
 
-  const connection = createConnectionManager({
-    initialMode: defaultMode,
-    defaultMode,
-    servo,
-    localCamera,
-    remoteCamera,
-    cameraDevice: config.camera.device,
-    logger,
-    ...(overrides.waitRelease ? { waitRelease: overrides.waitRelease } : {}),
-  });
-
-  let stopping = false;
   const apiHost = config.local.apiHost;
-  const remoteWebrtc = config.remoteWebrtc ?? { enabled: false };
-  const SESSION_MODE = { local: "LOCAL", remote: "REMOTE_WEBRTC" };
+  const remoteWebrtc = config.remoteWebrtc;
   const session = createWebrtcSession({
     pairingKey: config.local.pairingKey,
     deviceId: config.device.id,
     camera: localCamera,
     heartbeatTimeoutMs: config.local.heartbeatTimeoutMs,
     logger,
-    // Oturum açıkken servo yalnızca DataChannel'dan; bitince servo son konumunda
-    // kalır, varsayılan moda (REMOTE: SignalR + VDO.Ninja) dönülür.
-    onBegin: (s) => connection.setMode(SESSION_MODE[s.kind], { reason: `${s.kind === "local" ? "yerel" : "uzak"} WebRTC oturumu` }),
+    onBegin: (s) => setState(s.kind === "local" ? "LOCAL" : "REMOTE", "oturum açılıyor"),
+    // Oturum bitti: servo son konumunda kalır, kamera durdu; yeni bağlantı beklenir.
     onEnd: (reason, s, code) => {
-      hub?.notifySessionEnded(s, reason, code);
-      return stopping ? null : connection.setMode(defaultMode, { reason: "WebRTC oturumu sona erdi" });
+      hub.notifySessionEnded(s, reason, code);
+      setState("IDLE", reason);
     },
-    onMove: (angles) => servo.applyAngles(angles, "webrtc", { log: false }),
+    onMove: (angles) => servo.applyAngles(angles, { log: false }),
     local: {
       iceOptions: {
         // WebRTC yalnızca AP arayüzünden (yerel API ile aynı adres) aday üretir.
@@ -102,22 +73,20 @@ function createApp(config, overrides = {}) {
         ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
       },
     },
-    remote: remoteWebrtc.enabled ? { iceServers: remoteWebrtc.iceServers } : null,
+    remote: { iceServers: remoteWebrtc.iceServers },
     ...(overrides.sessionOptions ?? {}),
   });
 
-  const hub = remoteWebrtc.enabled
-    ? createWebrtcHub({
-        url: remoteWebrtc.hubUrl,
-        username: config.signalr.username,
-        password: config.signalr.password,
-        deviceId: config.device.id,
-        session,
-        logger,
-        signalR: overrides.signalRModule,
-        ...(overrides.hubOptions ?? {}),
-      })
-    : null;
+  const hub = createWebrtcHub({
+    url: remoteWebrtc.hubUrl,
+    username: remoteWebrtc.username,
+    password: remoteWebrtc.password,
+    deviceId: config.device.id,
+    session,
+    logger,
+    signalR: overrides.signalRModule,
+    ...(overrides.hubOptions ?? {}),
+  });
 
   function getDeviceInfo() {
     return {
@@ -126,13 +95,16 @@ function createApp(config, overrides = {}) {
       firmwareVersion: pkg.version,
       protocol: { id: protocol.PROTOCOL_ID, version: protocol.PROTOCOL_VERSION },
       transports: {
-        REMOTE: { servo: "SIGNALR", video: "WEBRTC_VDO_NINJA" },
         LOCAL: { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "HTTP" },
-        ...(hub
-          ? { REMOTE_WEBRTC: { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "SIGNALR_WEBRTC_HUB", protocol: protocol.REMOTE_PROTOCOL_ID } }
-          : {}),
+        REMOTE_WEBRTC: {
+          servo: "WEBRTC_DATACHANNEL",
+          video: "WEBRTC_H264",
+          signaling: "SIGNALR_WEBRTC_HUB",
+          protocol: protocol.REMOTE_PROTOCOL_ID,
+        },
       },
-      connectionMode: connection.getMode(),
+      connectionMode: MOBILE_CONNECTION_MODE[state],
+      state,
       pairingConfigured: Boolean(config.local.pairingKey),
     };
   }
@@ -143,15 +115,18 @@ function createApp(config, overrides = {}) {
     return {
       status: servoStatus.ready ? "ok" : "degraded",
       uptimeSec: Math.round(process.uptime()),
-      connection: connection.status(),
-      servo: { ready: servoStatus.ready, activeSource: servoStatus.activeSource, target: servoStatus.target },
-      signalr: signalr.status(),
-      remoteWebrtc: hub
-        ? { enabled: true, hub: hub.status(), stunServers: remoteWebrtc.iceServers.filter((s) => s.urls.startsWith("stun")).length, turnConfigured: remoteWebrtc.turnConfigured }
-        : { enabled: false },
+      state,
+      connectionMode: MOBILE_CONNECTION_MODE[state],
+      stateChangedAt,
+      servo: { ready: servoStatus.ready, target: servoStatus.target },
+      remoteWebrtc: {
+        hub: hub.status(),
+        stunServers: remoteWebrtc.iceServers.filter((s) => s.urls.startsWith("stun")).length,
+        turnConfigured: remoteWebrtc.turnConfigured,
+      },
       localApi: api.status(),
       session: session.publicStatus(),
-      camera: connection.cameraSummary(),
+      camera: localCamera.status(),
       ffmpeg,
       pairingConfigured: Boolean(config.local.pairingKey),
     };
@@ -168,32 +143,27 @@ function createApp(config, overrides = {}) {
   });
 
   async function start() {
-    // Servo (donanım PWM) önceki gibi ilk iş hazırlanır; hata varsa çağıran
-    // (server.js) uygulamayı kapatır — davranış değişmedi.
+    // Donanım PWM ilk iş hazırlanır; hata varsa çağıran (server.js) uygulamayı kapatır.
     await servo.init();
 
-    if (config.local.enabled) {
-      if (config.local.pairingKeyError) {
-        logger.error(`[Yerel] ${config.local.pairingKeyError} Yerel bağlantı açılamaz.`);
-      }
-      await localCamera.cleanupStale?.();
+    if (config.local.pairingKeyError) {
+      logger.error(`[WebRTC] ${config.local.pairingKeyError} Bağlantı açılamaz.`);
     }
-
-    connection.init();
-    signalr.start();
-    // Hub bağlantısı arka planda; internet yoksa yeniden dener, LOCAL'i etkilemez.
-    hub?.start();
+    await localCamera.cleanupStale?.();
 
     if (config.local.enabled) api.start();
     else logger.log("[Yerel] LOCAL_ENABLED=false: yerel API kapalı.");
+
+    // Hub bağlantısı arka planda; internet yoksa yeniden dener, LOCAL'i etkilemez.
+    hub.start();
+    logger.log("[Durum] IDLE: bağlantı bekleniyor (kamera kapalı).");
   }
 
   async function stop() {
-    stopping = true;
     await api.stop();
-    await hub?.stop();
+    await hub.stop();
     await session.shutdown();
-    await Promise.allSettled([connection.shutdown(), signalr.stop()]);
+    await localCamera.shutdown();
     servo.shutdown();
   }
 
@@ -201,13 +171,11 @@ function createApp(config, overrides = {}) {
     start,
     stop,
     servo,
-    signalr,
     session,
     hub,
     api,
-    connection,
     localCamera,
-    remoteCamera,
+    getState: () => state,
     getDeviceInfo,
     getHealth,
   };

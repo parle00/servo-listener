@@ -1,18 +1,14 @@
 // Ortam değişkenlerinden (.env) uygulama yapılandırmasını okur.
 //
-// Mevcut değişkenler (SIGNALR_*, SERVO_*, PWM_CHIP, CAMERA_* ...) aynı adla ve
-// aynı varsayılanlarla okunmaya devam eder. Yerel mod değişkenleri:
-// CONNECTION_MODE, LOCAL_*, CONTROL_HEARTBEAT_TIMEOUT_MS.
-//
-// Not: CAMERA_WIDTH/HEIGHT/FPS/BITRATE değerlerini VDO.Ninja yayını (camera.js)
-// kullanıyor. Yerel yayın LOCAL_CAMERA_* değişkenlerini okur; varsayılanlar
-// cihazda test edilen değerlerdir (640x480 YUYV @ 30 fps, 1500 kbps).
+// Gruplar: SERVO_* / PWM_CHIP (donanım PWM), LOCAL_* (yerel HTTP signaling ve
+// WebRTC), WEBRTC_HUB_URL + SIGNALR_USERNAME/PASSWORD + REMOTE_* (internet
+// üzerinden WebRTC signaling ve STUN/TURN), CAMERA_DEVICE + LOCAL_CAMERA_*
+// (iki bağlantının ortak kamera yayını; varsayılanlar cihazda test edilen
+// değerlerdir: 640x480 YUYV @ 30 fps, 1500 kbps).
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
-
-const MODES = ["REMOTE", "LOCAL"];
 
 function int(value, fallback, min, max) {
   if (value === undefined || value === null || String(value).trim() === "") {
@@ -28,11 +24,6 @@ function int(value, fallback, min, max) {
 function bool(value, fallback) {
   if (value === undefined || String(value).trim() === "") return fallback;
   return !["0", "false", "no", "off"].includes(String(value).trim().toLowerCase());
-}
-
-function mode(value, fallback) {
-  const upper = String(value ?? "").trim().toUpperCase();
-  return MODES.includes(upper) ? upper : fallback;
 }
 
 // "stun:a:3478, stun:b:19302" -> ["stun:a:3478", "stun:b:19302"]; geçersizler atlanır.
@@ -102,18 +93,11 @@ function defaultDeviceId(readFile) {
 
 function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
   const apiHost = (env.LOCAL_API_HOST || "192.168.1.1").trim();
-  const defaultMode = mode(env.CONNECTION_MODE, "REMOTE");
   const pairing = loadPairingKey(env, readFile);
   // "50000-50100": WebRTC UDP portlarını sabit aralıkta tut (isteğe bağlı).
   const portRange = /^(\d{4,5})-(\d{4,5})$/.exec(String(env.LOCAL_WEBRTC_PORT_RANGE ?? "").trim());
 
   return {
-    signalr: {
-      url: env.SIGNALR_URL,
-      username: env.SIGNALR_USERNAME,
-      password: env.SIGNALR_PASSWORD,
-    },
-
     servo: {
       channelX: 0, // GPIO12 (değiştirilmedi)
       channelY: 1, // GPIO13 (değiştirilmedi)
@@ -130,8 +114,6 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
       name: (env.DEVICE_NAME || "").trim() || "Rascal-Device",
     },
 
-    connection: { defaultMode },
-
     local: {
       enabled: bool(env.LOCAL_ENABLED, true),
       apiHost,
@@ -146,18 +128,18 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
       pairingKeyError: pairing.error,
     },
 
-    // REMOTE WebRTC (SignalR WebRtcHub signaling + STUN/TURN). Varsayılan kapalı:
-    // açılmadıkça mevcut REMOTE (SignalR + VDO.Ninja) davranışı aynen sürer.
-    // Hub kimlik doğrulaması mevcut SIGNALR_USERNAME / SIGNALR_PASSWORD ile.
+    // REMOTE WebRTC: SignalR WebRtcHub (yalnızca signaling, Basic kimlik
+    // doğrulaması) + STUN / isteğe bağlı TURN. Bilgiler ASLA loglanmaz.
     remoteWebrtc: {
-      enabled: bool(env.REMOTE_WEBRTC_ENABLED, false),
       hubUrl: (env.WEBRTC_HUB_URL || "").trim() || undefined,
+      username: env.SIGNALR_USERNAME,
+      password: env.SIGNALR_PASSWORD,
       iceServers: remoteIceServers(env),
       turnConfigured: remoteIceServers(env).some((server) => server.urls.startsWith("turn")),
     },
 
     camera: {
-      // Aynı fiziksel kamera; VDO.Ninja ve yerel yayın ortak kullanır (aynı anda değil).
+      // LOCAL ve REMOTE oturumları aynı kamera servisini kullanır (aynı anda tek oturum).
       device: env.CAMERA_DEVICE || "/dev/video0",
       ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
       local: {
@@ -173,4 +155,4 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
   };
 }
 
-module.exports = { loadConfig, loadPairingKey, remoteIceServers, MODES };
+module.exports = { loadConfig, loadPairingKey, remoteIceServers };

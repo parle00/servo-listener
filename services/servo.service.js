@@ -1,8 +1,8 @@
 // Servo kontrolü: donanım PWM sürücüsü + merkezi hareket fonksiyonu.
 //
-// SignalR (REMOTE) ve cihazın WebRTC DataChannel'ı (LOCAL / REMOTE_WEBRTC) aynı applyAngles() fonksiyonunu kullanır.
-// Aynı anda yalnızca bir kaynak (activeSource) servoları sürebilir; diğer
-// kaynaktan gelen komutlar uygulanmaz.
+// Tek kontrol kaynağı: cihazın WebRTC oturumundaki "servo" DataChannel'ı
+// (LOCAL ya da REMOTE). Aynı anda tek oturum olduğu için iki kaynak servoyu
+// aynı anda süremez (webrtc-session.js).
 //
 // PWM, açı eşlemesi, eksen yönleri, sınırlar ve yumuşatma mantığı önceki
 // server.js'ten değiştirilmeden taşınmıştır.
@@ -17,8 +17,6 @@ const path = require("node:path");
 //   dtoverlay=pwm-2chan,pin=12,func=4,pin2=13,func2=4
 const PWM_PERIOD_NS = 20_000_000; // 50 Hz
 const PWM_SYSFS = "/sys/class/pwm";
-
-const SOURCES = ["signalr", "webrtc"]; // webrtc: cihazın WebRTC DataChannel'ı (LOCAL / REMOTE_WEBRTC)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -115,7 +113,6 @@ function createServoController({
   pwm,
   config,
   logger = console,
-  initialSource = "signalr",
   now = () => performance.now(),
 }) {
   const SERVO_MIN_US = config.minUs;
@@ -156,9 +153,8 @@ function createServoController({
   let smoothTimer = null;
   let lastTickAt = 0;
 
-  let activeSource = initialSource;
-  let lastCommand = null; // { source, at }
-  const stats = { applied: 0, unchanged: 0, invalid: 0, inactiveSource: {} };
+  let lastCommand = null; // { at }
+  const stats = { applied: 0, unchanged: 0, invalid: 0 };
 
   function setServo(servo, angle) {
     const pulseUs = SERVO_MIN_US + (angle / 180) * (SERVO_MAX_US - SERVO_MIN_US);
@@ -227,12 +223,7 @@ function createServoController({
 
   // Merkezi hareket fonksiyonu. data: { x, y } (ya da { X, Y }).
   // Dönüş: { ok, changed?, reason? }
-  function applyAngles(data, source, { log = true } = {}) {
-    if (source !== activeSource) {
-      stats.inactiveSource[source] = (stats.inactiveSource[source] ?? 0) + 1;
-      return { ok: false, reason: "INACTIVE_SOURCE" };
-    }
-
+  function applyAngles(data, { log = true } = {}) {
     const x = parseAngle(data?.x ?? data?.X);
     const y = parseAngle(data?.y ?? data?.Y);
 
@@ -242,7 +233,7 @@ function createServoController({
       return { ok: false, reason: "INVALID_ANGLE" };
     }
 
-    lastCommand = { source, at: now() };
+    lastCommand = { at: now() };
 
     const finalX = 180 - x;
     const finalY = Math.max(SERVO_MIN_Y, y);
@@ -263,14 +254,6 @@ function createServoController({
     return { ok: true, changed: true };
   }
 
-  function setActiveSource(source) {
-    if (!SOURCES.includes(source)) {
-      throw new Error(`Bilinmeyen servo kaynağı: ${source}`);
-    }
-    // Kaynak değişince servo son pozisyonunda kalır; hedef sıfırlanmaz.
-    activeSource = source;
-  }
-
   function round(value) {
     return value === null ? null : Math.round(value * 100) / 100;
   }
@@ -278,16 +261,13 @@ function createServoController({
   function getStatus() {
     return {
       ready: Boolean(servoX && servoY),
-      activeSource,
       // Servoya giden açılar (X ters çevrilmiş, Y alt sınır uygulanmış).
       target: { x: round(target.x), y: round(target.y) },
       current: { x: round(current.x), y: round(current.y) },
       moving: Boolean(smoothTimer),
-      lastCommand: lastCommand
-        ? { source: lastCommand.source, ageMs: Math.round(now() - lastCommand.at) }
-        : null,
+      lastCommand: lastCommand ? { ageMs: Math.round(now() - lastCommand.at) } : null,
       limits: { min: 0, max: 180, minY: SERVO_MIN_Y, invertX: true },
-      stats: { ...stats, inactiveSource: { ...stats.inactiveSource } },
+      stats: { ...stats },
     };
   }
 
@@ -309,11 +289,9 @@ function createServoController({
   return {
     init,
     applyAngles,
-    setActiveSource,
-    getActiveSource: () => activeSource,
     getStatus,
     shutdown,
   };
 }
 
-module.exports = { createSysfsPwm, createServoController, parseAngle, SOURCES };
+module.exports = { createSysfsPwm, createServoController, parseAngle };

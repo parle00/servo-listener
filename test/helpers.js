@@ -271,25 +271,7 @@ function fakeWebrtcHubNetwork(options = {}) {
   return module;
 }
 
-// Uzak kamera (VDO.Ninja alt süreci) sahtesi.
-function fakeRemoteCamera(events = []) {
-  let active = false;
-  return {
-    events,
-    start() {
-      active = true;
-      events.push("remote:start");
-    },
-    async stop() {
-      if (active) events.push("remote:stop");
-      active = false;
-    },
-    status: () => ({ transport: "WEBRTC_VDO_NINJA", enabled: active, workerRunning: active }),
-    isActive: () => active,
-  };
-}
-
-// Yerel kamera sahtesi: gerçek werift izi, FFmpeg yok. writeFrames(n) ile iz'e RTP yazılır.
+// Kamera sahtesi: gerçek werift izi, FFmpeg yok. writeFrames(n) ile iz'e RTP yazılır.
 function fakeLocalCamera(events = [], { startError = null } = {}) {
   const { MediaStreamTrack } = require("werift");
   const track = new MediaStreamTrack({ kind: "video" });
@@ -350,7 +332,6 @@ module.exports = {
   createFakeExecFile,
   fakeSignalRModule,
   fakeWebrtcHubNetwork,
-  fakeRemoteCamera,
   fakeLocalCamera,
   sleep,
   waitFor,

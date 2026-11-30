@@ -5,11 +5,18 @@ const { loadConfig, remoteIceServers } = require("../config");
 
 const load = (env) => loadConfig(env, { readFile: () => { throw new Error("yok"); } });
 
-test("REMOTE WebRTC varsayılan kapalı; varsayılan STUN yalnızca Google, TURN yok", () => {
-  const { remoteWebrtc } = load({});
-  assert.equal(remoteWebrtc.enabled, false);
+test("REMOTE: hub adresi ve Basic bilgileri; varsayılan STUN yalnızca Google, TURN yok", () => {
+  const { remoteWebrtc } = load({ WEBRTC_HUB_URL: " https://h/hubs/webrtc ", SIGNALR_USERNAME: "u", SIGNALR_PASSWORD: "p" });
+  assert.equal(remoteWebrtc.hubUrl, "https://h/hubs/webrtc");
+  assert.equal(remoteWebrtc.username, "u");
+  assert.equal(remoteWebrtc.password, "p");
   assert.deepEqual(remoteWebrtc.iceServers, [{ urls: "stun:stun.l.google.com:19302" }]);
   assert.equal(remoteWebrtc.turnConfigured, false);
+  assert.equal("enabled" in remoteWebrtc, false, "geçiş bayrağı kaldırıldı");
+});
+
+test("yapılandırma yalnızca PWM, cihaz, LOCAL, REMOTE WebRTC ve kamera gruplarını içerir", () => {
+  assert.deepEqual(Object.keys(load({})).sort(), ["camera", "device", "local", "remoteWebrtc", "servo"]);
 });
 
 test("STUN ortam değişkeninden değiştirilebilir; boş = STUN yok; geçersiz şemalar atlanır", () => {
@@ -34,9 +41,7 @@ test("TURN isteğe bağlı: URL, kullanıcı adı ve parola birlikte verilirse e
     { urls: "turn:t:3478?transport=udp", username: "u", credential: "p" },
     { urls: "turns:t:5349", username: "u", credential: "p" },
   ]);
-  const config = load({ REMOTE_WEBRTC_ENABLED: "true", WEBRTC_HUB_URL: " https://h/hubs/webrtc ", REMOTE_TURN_URLS: "turn:t:3478", REMOTE_TURN_USERNAME: "u", REMOTE_TURN_PASSWORD: "p" });
-  assert.equal(config.remoteWebrtc.enabled, true);
-  assert.equal(config.remoteWebrtc.hubUrl, "https://h/hubs/webrtc");
+  const config = load({ REMOTE_TURN_URLS: "turn:t:3478", REMOTE_TURN_USERNAME: "u", REMOTE_TURN_PASSWORD: "p" });
   assert.equal(config.remoteWebrtc.turnConfigured, true);
 });
 

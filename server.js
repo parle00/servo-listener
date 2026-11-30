@@ -1,10 +1,10 @@
 // Giriş noktası (PM2: servo-listener).
 //
-// REMOTE (varsayılan): servo <- SignalR (ReceiveAngles), kamera -> VDO.Ninja
-// LOCAL             : servo + kamera -> cihazın WebRTC'si (werift), internetsiz
-// REMOTE_WEBRTC      : aynı WebRTC, internet üzerinden (SignalR WebRtcHub signaling,
-//                      STUN; REMOTE_WEBRTC_ENABLED=true ile)
-// Yerel HTTP API     : http://192.168.1.1:8080 (eşleştirme ve LOCAL signaling)
+// Cihazın kendi WebRTC bağlantısı (werift): H.264 görüntü + servo/control DataChannel'ları.
+//   LOCAL : signaling yerel HTTP API (http://192.168.1.1:8080), internetsiz
+//   REMOTE: signaling SignalR WebRtcHub (internet), STUN / isteğe bağlı TURN
+// Açılışta donanım PWM hazırlanır, yerel API ve hub bağlantısı başlar; kamera
+// yalnızca bir oturum açıkken yayın yapar.
 //
 // Bileşenler services/ altında; ayrıntılar README.md ve docs/ içinde.
 

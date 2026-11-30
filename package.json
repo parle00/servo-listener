@@ -1,7 +1,7 @@
 {
   "name": "servo-listener",
   "version": "1.0.0",
-  "description": "Rascal cihazı servo ve kamera servisi (REMOTE: SignalR/VDO.Ninja, LOCAL: yerel WebRTC)",
+  "description": "Rascal cihazı servo ve kamera servisi (WebRTC: LOCAL HTTP signaling, REMOTE SignalR WebRtcHub)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -14,7 +14,6 @@
   "dependencies": {
     "@microsoft/signalr": "^11.0.0",
     "dotenv": "^18.0.10",
-    "werift": "^0.28.0",
-    "ws": "^8.23.0"
+    "werift": "^0.28.0"
   }
 }

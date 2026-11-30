@@ -20,9 +20,9 @@
 // bağlantı yalnızca anahtarı bilen istemciyle kurulabilir. LOCAL ve REMOTE
 // imza metinleri farklı öneklidir (protocol.js); biri diğerinde geçmez.
 //
-// Aynı anda tek oturum (LOCAL ya da REMOTE). Oturum biterse (bye, bağlantı
-// kopması, heartbeat zaman aşımı) servo son konumunda kalır, kamera durur,
-// varsayılan moda dönülür.
+// Aynı anda tek oturum (LOCAL ya da REMOTE). Kamera yalnızca oturum açıkken
+// yayın yapar. Oturum biterse (bye, bağlantı kopması, heartbeat zaman aşımı)
+// servo son konumunda kalır, kamera durur ve cihaz yeni bağlantı bekler (IDLE).
 
 const crypto = require("node:crypto");
 const { RTCPeerConnection, useH264 } = require("werift");
@@ -84,21 +84,21 @@ function createWebrtcSession({
   pairingKey,
   deviceId,
   camera, // local-camera.js
-  onBegin = async () => {}, // (session) => oturum moduna geç (kamera serbest bırakılır)
-  onEnd = async () => {}, // (reason, session) => varsayılan moda dön
+  onBegin = async () => {}, // (session) => durum LOCAL / REMOTE
+  onEnd = async () => {}, // (reason, session, code) => durum IDLE
   onMove, // ({x, y}) => servo.applyAngles(...)
   heartbeatTimeoutMs = 3000,
   // LOCAL: yalnızca yerel host adayları, STUN/TURN yok.
   local = { iceOptions: {}, connectTimeoutMs: 15_000, gatherTimeoutMs: 3000 },
-  // REMOTE: null ise kapalı. { iceServers, iceOptions, connectTimeoutMs, gatherTimeoutMs }
-  remote = null,
+  // REMOTE: yapılandırılmış STUN / isteğe bağlı TURN.
+  remote = { iceServers: [] },
   logger = console,
   now = () => performance.now(),
   randomBytes = crypto.randomBytes,
 }) {
   const transports = {
     local: { iceOptions: {}, connectTimeoutMs: 15_000, gatherTimeoutMs: 3000, ...local },
-    remote: remote ? { iceServers: [], iceOptions: {}, connectTimeoutMs: 30_000, gatherTimeoutMs: 5000, ...remote } : null,
+    remote: { iceServers: [], iceOptions: {}, connectTimeoutMs: 30_000, gatherTimeoutMs: 5000, ...remote },
   };
   // Taşıma başına ayrı challenge havuzu: REMOTE'tan gelen istek seli LOCAL'deki
   // bekleyen el sıkışmayı silemez (ve tersi).
@@ -109,12 +109,9 @@ function createWebrtcSession({
   const timer = setInterval(checkTimeouts, 250);
   timer.unref?.();
 
-  function requireTransport(kind) {
+  function requirePairing() {
     if (!pairingKey) {
       throw new SessionError("PAIRING_NOT_CONFIGURED", 503, "Cihazda eşleştirme anahtarı tanımlı değil; bağlantı kapalı.");
-    }
-    if (!transports[kind]) {
-      throw new SessionError("TRANSPORT_DISABLED", 503, `${kind} WebRTC bağlantısı kapalı.`);
     }
   }
 
@@ -132,7 +129,7 @@ function createWebrtcSession({
   // ------------------------------------------------------------ 1. challenge
 
   function createChallenge(peer) {
-    requireTransport(peer.kind);
+    requirePairing();
     const pool = challenges[peer.kind];
     const t = now();
     for (const [id, c] of pool) if (c.expiresAt <= t) pool.delete(id);
@@ -159,7 +156,7 @@ function createWebrtcSession({
   // ------------------------------------------------------------ 2. start + offer
 
   async function startSession(body, peer) {
-    requireTransport(peer.kind);
+    requirePairing();
     const { challengeId, clientNonce, clientId, proof } = body ?? {};
     if (
       !protocol.isHex(challengeId, 16, 16) ||
@@ -223,7 +220,7 @@ function createWebrtcSession({
     try {
       await onBegin(session);
       // Kamera ayrıca başlar; hata verse bile servo kontrolü çalışır (durum kontrol kanalından okunur).
-      camera.start().catch((error) => logger.error("[Yerel Kamera]", error.message));
+      camera.start().catch((error) => logger.error("[Kamera]", error.message));
 
       const pc = new RTCPeerConnection({
         codecs: { video: [useH264()], audio: [] },
@@ -288,7 +285,7 @@ function createWebrtcSession({
   // ------------------------------------------------------------ 3. answer
 
   async function acceptAnswer(body, peer) {
-    requireTransport(peer.kind);
+    requirePairing();
     const { sessionId, sdp, proof } = body ?? {};
     const session = active;
     if (!session || session.id !== sessionId || !samePeer(session, peer) || session.state !== "offered") {
@@ -459,7 +456,7 @@ function createWebrtcSession({
       } catch {
         // kapanış hataları önemsiz
       }
-      await camera.stop().catch((error) => logger.error("[Yerel Kamera]", error.message));
+      await camera.stop().catch((error) => logger.error("[Kamera]", error.message));
       await Promise.resolve(onEnd(reason, session, code)).catch((error) => logger.error(LOG[session.kind], error.message));
     })();
     return ending.finally(() => {
@@ -508,7 +505,6 @@ function createWebrtcSession({
     endSession,
     publicStatus,
     getActive: () => active,
-    remoteEnabled: () => Boolean(transports.remote),
     shutdown,
   };
 }

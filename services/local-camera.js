@@ -1,11 +1,10 @@
-// LOCAL mod kamera kaynağı: USB kamera -> FFmpeg (libx264, RTP) -> werift video izi
+// Ortak kamera kaynağı (LOCAL ve REMOTE oturumları): USB kamera -> FFmpeg
+// (libx264, RTP) -> werift video izi. Yalnızca bir oturum açıkken çalışır.
 //
 // FFmpeg yalnızca H.264 kodlar ve RTP paketlerini 127.0.0.1'deki bir sokete
 // gönderir; paketler değiştirilmeden werift MediaStreamTrack'e yazılır.
 // Şifreleme (SRTP), RTCP, NACK ve tıkanıklık davranışı WebRTC yığınına (werift)
-// aittir — burada özel bir medya protokolü yoktur. Bu, REMOTE moddaki
-// VDO.Ninja yayınının (camera.js) gerçek cihazda daha düşük gecikme veren
-// zincirinin aynısıdır; yalnızca signaling yereldir.
+// aittir — burada özel bir medya protokolü yoktur.
 //
 // Düşük gecikme seçimleri (ffmpegArgs):
 // - Kare kopyalama / yeniden zamanlama yok (-fps_mode passthrough): kamera 30
@@ -21,10 +20,10 @@ const os = require("node:os");
 const { MediaStreamTrack, RtpPacket } = require("werift");
 const { findDeviceHolders } = require("./device-resource");
 
-const LOG = "[Yerel Kamera]";
+const LOG = "[Kamera]";
 
-// Komut satırında bu işaret bulunan FFmpeg süreçleri yerel yayına aittir
-// (VDO.Ninja'nın işareti "servo-listener-camera"; birbirlerine dokunmazlar).
+// Komut satırında bu işaret bulunan FFmpeg süreçleri bu servise aittir;
+// açılışta önceki çalışmadan kalanlar temizlenir (cleanupStale).
 const FFMPEG_MARKER = "rascal-local-camera";
 
 const RESOLUTIONS = {
