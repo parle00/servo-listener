@@ -57,21 +57,21 @@ test("aktif olmayan kaynak servoyu süremez (iki kaynak aynı anda kontrol edeme
   servo.applyAngles({ x: 90, y: 90 }, "signalr");
   const writesBefore = pwm.writes.length;
 
-  assert.equal(servo.applyAngles({ x: 10, y: 10 }, "local").reason, "INACTIVE_SOURCE");
+  assert.equal(servo.applyAngles({ x: 10, y: 10 }, "webrtc").reason, "INACTIVE_SOURCE");
   assert.equal(pwm.writes.length, writesBefore);
 
-  servo.setActiveSource("local");
+  servo.setActiveSource("webrtc");
   assert.equal(servo.applyAngles({ x: 10, y: 100 }, "signalr").reason, "INACTIVE_SOURCE");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "local").ok, true);
+  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "webrtc").ok, true);
   assert.deepEqual(servo.getStatus().target, { x: 170, y: 100 });
-  assert.deepEqual(servo.getStatus().stats.inactiveSource, { local: 1, signalr: 1 });
+  assert.deepEqual(servo.getStatus().stats.inactiveSource, { webrtc: 1, signalr: 1 });
 });
 
 test("kaynak değişince servo son pozisyonunu korur", async () => {
   const { servo, pwm } = await makeServo();
   servo.applyAngles({ x: 60, y: 100 }, "signalr");
   const writes = pwm.writes.length;
-  servo.setActiveSource("local");
+  servo.setActiveSource("webrtc");
   assert.equal(pwm.writes.length, writes);
   assert.deepEqual(servo.getStatus().target, { x: 120, y: 100 });
 });
@@ -89,8 +89,8 @@ test("Yerel (DataChannel) hareketleri tek tek loglanmaz, SignalR hareketleri ön
   servo.applyAngles({ x: 90, y: 100 }, "signalr");
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
 
-  servo.setActiveSource("local");
-  servo.applyAngles({ x: 80, y: 100 }, "local", { log: false });
+  servo.setActiveSource("webrtc");
+  servo.applyAngles({ x: 80, y: 100 }, "webrtc", { log: false });
   assert.equal(logger.logs.filter((l) => l.startsWith("Servo X:")).length, 1);
 });
 

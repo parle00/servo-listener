@@ -1,22 +1,28 @@
 #!/usr/bin/env node
-// LOCAL mod referans istemcisi ve test aracı (werift ile; mobil uygulamanın
-// react-native-webrtc ile izleyeceği akışın çalışan örneği).
+// Cihaz WebRTC referans istemcisi ve test aracı (werift ile; mobil uygulamanın
+// react-native-webrtc ile izleyeceği akışın çalışan örneği). LOCAL (HTTP
+// signaling, aynı Wi-Fi) ve REMOTE (SignalR WebRtcHub, internet) aynı komutlarla.
 //
 // Kullanım:
 //   node tools/local-client.js [seçenekler] <komut>
 //   Anahtar: LOCAL_PAIRING_KEY=<hex> ortam değişkeni veya --key-file <dosya>
+//   REMOTE: --remote --device <deviceId>; hub adresi ve Basic kimlik bilgileri
+//           .env'den (WEBRTC_HUB_URL, SIGNALR_USERNAME, SIGNALR_PASSWORD), STUN/TURN
+//           REMOTE_STUN_URLS / REMOTE_TURN_* (varsayılan: stun:stun.l.google.com:19302)
 //
 // Komutlar:
-//   info      Cihaz bilgisi (kimlik doğrulama gerekmez)
-//   health    Sağlık durumu
+//   info      Cihaz bilgisi (LOCAL, kimlik doğrulama gerekmez)
+//   health    Sağlık durumu (LOCAL)
+//   online    Cihaz hub'a bağlı mı (REMOTE: IsDeviceOnline)
 //   sweep     Bağlan, X/Y eksenlerini 50 Hz ile DataChannel üzerinden gez
-//   camera    Bağlan, görüntüyü al; gelen kare / fps / anahtar kare istatistikleri
+//   camera    Bağlan, görüntüyü al; kare / fps / anahtar kare ve ICE yolu (P2P/TURN)
 //   view      Tarayıcıda izle: http://127.0.0.1:8090 (düşük gecikmeli WebRTC izleyici,
-//             ok tuşlarıyla servo, uçtan uca gecikme ölçümü için ms saati)
+//             ok tuşlarıyla servo, ICE yolu, RTT/kayıp/jitter, gecikme ölçümü için ms saati)
 //
 // Seçenekler:
 //   --host 192.168.1.1  --api-port 8080  --seconds 10  --client-id cli-test
 //   --key-file <dosya>
+//   --remote  --device rascal-xxxxxxxxxxxx  --hub-url https://.../hubs/webrtc
 //   --sweep             camera: görüntü alırken servoları da 50 Hz ile gez
 //   --resolution 720p   camera/view: 480p | 720p | 1080p (kontrol kanalından)
 //   --fps 30 --bitrate 1500 --keyframe-ms 1000
@@ -29,6 +35,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { RTCPeerConnection, useH264 } = require("werift");
 const protocol = require("../services/protocol");
+const { remoteIceServers } = require("../config");
 
 function parseArgs(argv) {
   const opts = {
@@ -40,6 +47,9 @@ function parseArgs(argv) {
     sweep: false,
     camera: {},
     viewPort: 8090,
+    remote: false,
+    device: null,
+    hubUrl: null,
     command: null,
   };
   const num = (value, name) => {
@@ -61,6 +71,9 @@ function parseArgs(argv) {
     else if (arg === "--bitrate") opts.camera.bitrateKbps = num(next(), arg);
     else if (arg === "--keyframe-ms") opts.camera.keyframeIntervalMs = num(next(), arg);
     else if (arg === "--view-port") opts.viewPort = num(next(), arg);
+    else if (arg === "--remote") opts.remote = true;
+    else if (arg === "--device") opts.device = next();
+    else if (arg === "--hub-url") opts.hubUrl = next();
     else if (!arg.startsWith("--")) opts.command = arg;
     else throw new Error(`Bilinmeyen seçenek: ${arg}`);
   }
@@ -140,6 +153,112 @@ class Signaling {
 }
 
 // ---------------------------------------------------------------------------
+// Signaling (SignalR WebRtcHub) — REMOTE. Aynı arayüz: start() / answer() / close().
+// Hub yalnızca mesajları iletir; doğrulama eşleştirme anahtarıyla (HMAC) yapılır.
+// ---------------------------------------------------------------------------
+
+class HubSignaling {
+  constructor(opts, pairingKey, { signalR = require("@microsoft/signalr"), env = process.env } = {}) {
+    this.opts = opts;
+    this.key = pairingKey;
+    this.signalR = signalR;
+    this.url = opts.hubUrl || env.WEBRTC_HUB_URL;
+    this.username = env.SIGNALR_USERNAME;
+    this.password = env.SIGNALR_PASSWORD;
+    this.waiters = [];
+    this.onSessionEnded = null;
+  }
+
+  async connect() {
+    if (this.connection) return;
+    if (!this.url || !this.username || !this.password) {
+      throw new Error("REMOTE için WEBRTC_HUB_URL (ya da --hub-url), SIGNALR_USERNAME ve SIGNALR_PASSWORD gerekli.");
+    }
+    if (!this.opts.device) throw new Error("REMOTE için --device <deviceId> gerekli.");
+    const credentials = Buffer.from(`${this.username}:${this.password}`).toString("base64");
+    this.connection = new this.signalR.HubConnectionBuilder()
+      .withUrl(this.url, { headers: { Authorization: `Basic ${credentials}` } })
+      .build();
+    this.connection.on("ReceiveSignal", (message) => {
+      if (message?.fromConnectionId !== this.deviceConnectionId) return; // yalnızca cihazdan
+      if (message.type === "session-ended") this.onSessionEnded?.(message.payload);
+      for (const waiter of [...this.waiters]) waiter(message);
+    });
+    this.connection.on("DeviceDisconnected", () => this.onSessionEnded?.({ code: "DEVICE_DISCONNECTED", reason: "Cihaz hub'dan ayrıldı." }));
+    await this.connection.start();
+  }
+
+  online() {
+    return this.connect().then(() => this.connection.invoke("IsDeviceOnline", this.opts.device));
+  }
+
+  // Cihaza istek gönder, yanıt türünü ya da bu isteğe ait hatayı bekle.
+  request(type, payload, replyType, timeoutMs = 20_000) {
+    return new Promise((resolve, reject) => {
+      const done = (fn, value) => {
+        clearTimeout(timer);
+        this.waiters = this.waiters.filter((w) => w !== waiter);
+        fn(value);
+      };
+      const waiter = (message) => {
+        if (message.type === replyType) done(resolve, message.payload);
+        else if (message.type === "error" && message.payload?.requestType === type) {
+          done(reject, new Error(`${type} -> ${message.payload.code}: ${message.payload.message}`));
+        }
+      };
+      const timer = setTimeout(() => done(reject, new Error(`${type}: cihazdan yanıt gelmedi (zaman aşımı)`)), timeoutMs);
+      this.waiters.push(waiter);
+      this.connection
+        .invoke("SendSignal", { targetConnectionId: this.deviceConnectionId, type, payload })
+        .catch((error) => done(reject, error));
+    });
+  }
+
+  async start() {
+    await this.connect();
+    this.deviceConnectionId = await this.connection.invoke("ConnectToDevice", this.opts.device);
+    if (!this.deviceConnectionId) throw new Error("Cihaz çevrimdışı.");
+    const challenge = await this.request("challenge", {}, "challenge");
+    if (challenge.deviceConnectionId !== this.deviceConnectionId) throw new Error("Beklenmeyen cihaz bağlantısı.");
+    const clientNonce = crypto.randomBytes(16).toString("hex");
+    const clientId = this.opts.clientId;
+    this.ctx = {
+      deviceId: this.opts.device,
+      deviceConnectionId: this.deviceConnectionId,
+      viewerConnectionId: this.connection.connectionId,
+      serverNonce: challenge.serverNonce,
+      clientNonce,
+    };
+    const proof = protocol.hmacHex(
+      this.key,
+      protocol.remote.startProofMessage({ ...this.ctx, challengeId: challenge.challengeId, clientId }),
+    );
+    const started = await this.request("start", { challengeId: challenge.challengeId, clientNonce, clientId, proof }, "offer");
+    this.ctx.sessionId = started.sessionId;
+    const expected = protocol.hmacHex(this.key, protocol.remote.offerProofMessage({ ...this.ctx, sdp: started.offer.sdp }));
+    if (!protocol.safeEqualHex(expected, started.serverProof)) {
+      throw new Error("Cihaz kanıtı geçersiz — yanlış cihaz/anahtar ya da SDP değiştirilmiş.");
+    }
+    return started;
+  }
+
+  answer(sdp) {
+    const proof = protocol.hmacHex(this.key, protocol.remote.answerProofMessage({ ...this.ctx, sdp }));
+    return this.request("answer", { sessionId: this.ctx.sessionId, sdp, proof }, "answer-ok");
+  }
+
+  async close() {
+    try {
+      await this.connection?.stop();
+    } catch {
+      // önemli değil
+    }
+  }
+}
+
+const createSignaling = (opts, key, deps) => (opts.remote ? new HubSignaling(opts, key, deps) : new Signaling(opts, key));
+
+// ---------------------------------------------------------------------------
 // werift istemcisi
 // ---------------------------------------------------------------------------
 
@@ -156,18 +275,35 @@ function localAddressFor(host) {
   });
 }
 
-async function connect(opts, key, { onRtp, heartbeat: sendHeartbeat = true } = {}) {
-  const signaling = new Signaling(opts, key);
+async function connect(opts, key, { onRtp, heartbeat: sendHeartbeat = true, signalR, env = process.env, iceOptions = {} } = {}) {
+  const signaling = createSignaling(opts, key, { signalR, env });
   const t0 = performance.now();
-  const started = await signaling.start();
+  let ended = null;
+  const endedPromise = new Promise((_, reject) => {
+    signaling.onSessionEnded = (info) => {
+      ended = info;
+      reject(new Error(`Cihaz oturumu kapattı: ${info?.code} — ${info?.reason}`));
+    };
+  });
+  endedPromise.catch(() => {});
+  let started;
+  try {
+    started = await signaling.start();
+  } catch (error) {
+    await signaling.close?.();
+    throw error;
+  }
 
-  const localIp = await localAddressFor(opts.host);
+  // LOCAL: yalnızca cihaza giden yerel arayüz, STUN/TURN yok.
+  // REMOTE: yapılandırılmış STUN (varsayılan Google) ve varsa TURN.
+  const localIp = opts.remote ? null : await localAddressFor(opts.host);
   const pc = new RTCPeerConnection({
     codecs: { video: [useH264()], audio: [] },
-    iceServers: [],
+    iceServers: opts.remote ? remoteIceServers(env) : [],
     iceUseDefaultStunServer: false,
     iceUseIpv6: false,
     ...(localIp ? { iceInterfaceAddresses: { udp4: localIp } } : {}),
+    ...iceOptions,
   });
   const channels = {};
   const opened = new Promise((resolve) => {
@@ -185,8 +321,19 @@ async function connect(opts, key, { onRtp, heartbeat: sendHeartbeat = true } = {
   if (pc.iceGatheringState !== "complete") {
     await new Promise((resolve) => pc.iceGatheringStateChange.subscribe((s) => s === "complete" && resolve()));
   }
-  await signaling.answer(pc.localDescription.sdp);
-  await Promise.race([opened, sleep(10_000).then(() => Promise.reject(new Error("WebRTC bağlantısı kurulamadı.")))]);
+  try {
+    await signaling.answer(pc.localDescription.sdp);
+    const limitMs = opts.remote ? 35_000 : 10_000;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("WebRTC bağlantısı kurulamadı (ICE zaman aşımı).")), limitMs);
+    });
+    await Promise.race([opened, endedPromise, timeout]).finally(() => clearTimeout(timer));
+  } catch (error) {
+    await pc.close();
+    await signaling.close?.();
+    throw error;
+  }
   const connectMs = Math.round(performance.now() - t0);
 
   // Kontrol kanalı: istek/yanıt (id ile).
@@ -219,6 +366,7 @@ async function connect(opts, key, { onRtp, heartbeat: sendHeartbeat = true } = {
     sendMove(x, y) {
       channels.servo.send(JSON.stringify({ t: "move", seq: ++seq, x, y }));
     },
+    ended: () => ended,
     async close() {
       clearInterval(heartbeat);
       try {
@@ -228,6 +376,7 @@ async function connect(opts, key, { onRtp, heartbeat: sendHeartbeat = true } = {
         // kapanmış olabilir
       }
       await pc.close();
+      await signaling.close?.();
     },
   };
 }
@@ -245,6 +394,12 @@ async function sweep(link, seconds) {
   }
   link.sendMove(90, 110);
   return sent;
+}
+
+// Cihazın bildirdiği seçilmiş ICE çifti: relay yoksa doğrudan P2P.
+function formatPath(path) {
+  if (!path) return "ICE yolu: henüz bilinmiyor";
+  return `ICE yolu: ${path.relay ? "TURN (relay)" : "doğrudan (P2P)"} — cihaz ${path.local} <-> istemci ${path.remote}`;
 }
 
 function formatCamera(camera) {
@@ -273,9 +428,13 @@ function serveViewer(opts, key) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html);
       } else if (req.method === "POST" && req.url === "/start") {
-        signaling = new Signaling(opts, key);
+        await signaling?.close?.();
+        signaling = createSignaling(opts, key);
+        signaling.onSessionEnded = (info) => console.log(`Cihaz oturumu kapattı: ${info?.code} — ${info?.reason}`);
         const started = await signaling.start();
-        reply(200, { offer: started.offer, camera: opts.camera });
+        // Tarayıcı aynı ICE sunucularını kullanır (REMOTE: STUN/TURN; LOCAL: yok).
+        // TURN bilgisi yalnızca bu bilgisayardaki sayfaya (127.0.0.1) gider.
+        reply(200, { offer: started.offer, iceServers: opts.remote ? remoteIceServers(process.env) : [], remote: opts.remote });
       } else if (req.method === "POST" && req.url === "/answer") {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -290,16 +449,31 @@ function serveViewer(opts, key) {
   });
   // Yalnızca bu bilgisayardan erişilebilir (127.0.0.1); tarayıcıda güvenli bağlam.
   server.listen(opts.viewPort, "127.0.0.1", () => {
-    console.log(`Tarayıcıda açın: http://127.0.0.1:${opts.viewPort}  (Ctrl+C ile çıkış)`);
+    console.log(
+      `Tarayıcıda açın: http://127.0.0.1:${opts.viewPort}  (${opts.remote ? `REMOTE, cihaz ${opts.device}` : `LOCAL, ${opts.host}`}; Ctrl+C ile çıkış)`,
+    );
   });
 }
 
 // ---------------------------------------------------------------------------
 
 async function main() {
+  // REMOTE için hub adresi, Basic kimlik bilgileri ve STUN/TURN ayarları .env'den.
+  require("dotenv").config({ quiet: true, path: path.join(__dirname, "..", ".env") });
   const opts = parseArgs(process.argv.slice(2));
   const signaling = new Signaling(opts, null);
 
+  if (opts.command === "online") {
+    const hub = new HubSignaling({ ...opts, remote: true }, null);
+    try {
+      const online = await hub.online();
+      console.log(`${opts.device}: ${online ? "çevrimiçi (hub'a kayıtlı)" : "çevrimdışı"}`);
+      if (!online) process.exitCode = 1;
+    } finally {
+      await hub.close();
+    }
+    return;
+  }
   if (opts.command === "info" || opts.command === "health") {
     console.log(JSON.stringify(await signaling.request("GET", `/api/device/${opts.command}`), null, 2));
     return;
@@ -309,7 +483,7 @@ async function main() {
     return;
   }
   if (!["sweep", "camera"].includes(opts.command)) {
-    console.log("Komut: info | health | sweep | camera | view  (ayrıntı: dosya başındaki açıklama)");
+    console.log("Komut: info | health | online | sweep | camera | view  (ayrıntı: dosya başındaki açıklama)");
     process.exitCode = 2;
     return;
   }
@@ -333,7 +507,11 @@ async function main() {
       if (video.times.length > 120) video.times = video.times.slice(-60);
     },
   });
-  console.log(`Bağlandı (oturum ${link.sessionId.slice(0, 8)}…, signaling + ICE + DTLS: ${link.connectMs} ms)`);
+  console.log(
+    `Bağlandı (${opts.remote ? "REMOTE" : "LOCAL"}, oturum ${link.sessionId.slice(0, 8)}…, signaling + ICE + DTLS: ${link.connectMs} ms)`,
+  );
+  await sleep(300);
+  console.log(formatPath((await link.control("status")).session.path));
 
   let closing = false;
   const finish = async () => {
@@ -364,7 +542,8 @@ async function main() {
         const status = await link.control("status").catch(() => null);
         console.log(
           `[istemci] alınan kare=${video.frames} fps=${fps.toFixed(1)} IDR=${video.keyframes} ` +
-            `ilk IDR=${video.firstKeyframeMs ?? "-"} ms | [${status ? formatCamera(status.camera) : "-"}]`,
+            `ilk IDR=${video.firstKeyframeMs ?? "-"} ms | [${status ? formatCamera(status.camera) : "-"}]` +
+            (status?.session.path?.relay ? " | TURN" : ""),
         );
       }, 2000);
       if (opts.sweep) {
@@ -395,4 +574,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { Signaling, connect, isKeyframeStart };
+module.exports = { Signaling, HubSignaling, connect, isKeyframeStart, formatPath };

@@ -147,14 +147,17 @@ function createFakeExecFile({ missing = false, encoders = ["libx264"] } = {}) {
   return execFile;
 }
 
-// @microsoft/signalr sahtesi.
-function fakeSignalRModule({ failStart = false } = {}) {
+// @microsoft/signalr sahtesi. failStart: true ya da () => boolean (her start'ta sorulur).
+// invoke çağrıları connection.invocations'a yazılır; onInvoke ile yanıt verilebilir.
+function fakeSignalRModule({ failStart = false, onInvoke = null } = {}) {
   const HubConnectionState = {
     Disconnected: "Disconnected",
     Connecting: "Connecting",
     Connected: "Connected",
+    Reconnecting: "Reconnecting",
   };
   const built = [];
+  let nextId = 1;
 
   class HubConnectionBuilder {
     withUrl(url, options) {
@@ -167,31 +170,59 @@ function fakeSignalRModule({ failStart = false } = {}) {
     }
     build() {
       const handlers = {};
+      const listenerCounts = {};
       const connection = {
         url: this.url,
         options: this.options,
         state: HubConnectionState.Disconnected,
+        connectionId: null,
         handlers,
+        listenerCounts,
+        invocations: [],
         startCalls: 0,
         on: (name, fn) => {
           handlers[name] = fn;
+          listenerCounts[name] = (listenerCounts[name] ?? 0) + 1;
         },
-        onreconnecting: () => {},
-        onreconnected: () => {},
+        onreconnecting: (fn) => {
+          handlers.__reconnecting = fn;
+        },
+        onreconnected: (fn) => {
+          handlers.__reconnected = fn;
+        },
         onclose: (fn) => {
           handlers.__close = fn;
         },
         start: async () => {
           connection.startCalls++;
-          if (failStart) {
+          if (typeof failStart === "function" ? failStart() : failStart) {
             throw new Error("getaddrinfo ENOTFOUND socket.rascal.com.tr");
           }
           connection.state = HubConnectionState.Connected;
+          connection.connectionId = `conn-${nextId++}`;
         },
         stop: async () => {
           connection.state = HubConnectionState.Disconnected;
         },
+        invoke: async (method, ...args) => {
+          connection.invocations.push({ method, args });
+          return onInvoke ? onInvoke(connection, method, ...args) : undefined;
+        },
         emit: (name, data) => handlers[name]?.(data),
+        // Otomatik yeniden bağlanma: yeni bağlantı kimliği.
+        simulateReconnect: async () => {
+          connection.state = HubConnectionState.Reconnecting;
+          handlers.__reconnecting?.();
+          connection.state = HubConnectionState.Connected;
+          connection.connectionId = `conn-${nextId++}`;
+          await handlers.__reconnected?.(connection.connectionId);
+        },
+        // Bağlantı tamamen kapandı (yeniden bağlanma da başarısız).
+        simulateClose: () => {
+          connection.state = HubConnectionState.Disconnected;
+          handlers.__close?.();
+        },
+        sent: (type) => connection.invocations.filter((i) => i.method === "SendSignal" && (!type || i.args[0].type === type)).map((i) => i.args[0]),
       };
       built.push(connection);
       return connection;
@@ -199,6 +230,45 @@ function fakeSignalRModule({ failStart = false } = {}) {
   }
 
   return { HubConnectionBuilder, HubConnectionState, built };
+}
+
+// Bellek içi WebRtcHub: .NET hub sözleşmesini (RegisterDevice, ConnectToDevice,
+// IsDeviceOnline, SendSignal -> ReceiveSignal, ViewerDisconnected) bağlantılar
+// arasında taklit eder; JSON serileştirme ve 32 KB gelen mesaj sınırı dahil.
+function fakeWebrtcHubNetwork(options = {}) {
+  const devices = new Map(); // deviceId -> bağlantı
+  const module = fakeSignalRModule({
+    ...options,
+    onInvoke: (connection, method, arg) => {
+      if (Buffer.byteLength(JSON.stringify(arg ?? null)) > 32 * 1024) {
+        throw new Error("Hub: mesaj 32 KB sınırını aşıyor");
+      }
+      const online = (c) => c && c.state === "Connected";
+      if (method === "RegisterDevice") {
+        devices.set(arg, connection);
+      } else if (method === "IsDeviceOnline") {
+        return online(devices.get(arg));
+      } else if (method === "ConnectToDevice") {
+        const device = devices.get(arg);
+        if (!online(device)) throw new Error("Cihaz çevrimdışı");
+        return device.connectionId;
+      } else if (method === "SendSignal") {
+        const target = module.built.find((c) => c.connectionId === arg.targetConnectionId && online(c));
+        if (target) {
+          const message = JSON.parse(JSON.stringify({ fromConnectionId: connection.connectionId, type: arg.type, payload: arg.payload }));
+          setImmediate(() => target.emit("ReceiveSignal", message));
+        }
+      }
+      return undefined;
+    },
+  });
+  // İzleyici bağlantısı koptu: cihazlara ViewerDisconnected.
+  module.disconnectViewer = (connection) => {
+    const id = connection.connectionId;
+    connection.state = "Disconnected";
+    for (const device of devices.values()) device.emit("ViewerDisconnected", id);
+  };
+  return module;
 }
 
 // Uzak kamera (VDO.Ninja alt süreci) sahtesi.
@@ -279,6 +349,7 @@ module.exports = {
   createFakeSpawn,
   createFakeExecFile,
   fakeSignalRModule,
+  fakeWebrtcHubNetwork,
   fakeRemoteCamera,
   fakeLocalCamera,
   sleep,

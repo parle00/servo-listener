@@ -120,7 +120,7 @@ Diğer kontroller:
 - **Yanlış anahtar:** `LOCAL_PAIRING_KEY=$(openssl rand -hex 32) node tools/local-client.js --host 192.168.1.1 sweep` → `401 AUTH_FAILED`.
 - **Tek oturum:** `camera` çalışırken ikinci terminalde `sweep` → `409 SESSION_BUSY`.
 - **Bağlantı kesilmesi:** `camera --seconds 60` sırasında istemciyi `Ctrl+Z` ile dondurun. ~3 sn içinde Pi logunda `Oturum kapandı (... heartbeat zaman aşımı)` görülmeli; servolar son konumda kalmalı. Ardından `kill %1`.
-- **LOCAL'de SignalR yok sayılır:** yerel bağlantı açıkken web uygulamasından hareket gönderin. Servo tepki vermemeli; logda bir kez `LOCAL modda SignalR hareketleri uygulanmıyor` görülmeli.
+- **LOCAL'de SignalR yok sayılır:** yerel bağlantı açıkken web uygulamasından hareket gönderin. Servo tepki vermemeli; logda bir kez `WebRTC oturumu (LOCAL / REMOTE_WEBRTC) açıkken SignalR hareketleri uygulanmıyor` görülmeli.
 
 ## 8. Görüntü ve gecikme (tarayıcı izleyici)
 
@@ -159,7 +159,59 @@ v4l2-ctl -d /dev/video0 --set-ctrl=exposure_dynamic_framerate=0     # eski çeki
 
 `camera` çıktısındaki `fps` değeri hangi ayarın etkili olduğunu gösterir.
 
-## 10. İnternet olmadan çalışma
+## 10. REMOTE WebRTC (internet üzerinden, VDO.Ninja olmadan)
+
+Varsayılan kapalıdır. Kapalıyken cihaz eskisi gibi çalışır (SignalR servo + VDO.Ninja).
+
+**Pi'de etkinleştirme:**
+
+```bash
+cd "$APP_DIR"
+sed -i 's/^REMOTE_WEBRTC_ENABLED=.*/REMOTE_WEBRTC_ENABLED=true/' .env
+grep -E "^(REMOTE_WEBRTC_ENABLED|WEBRTC_HUB_URL|REMOTE_STUN_URLS)" .env
+curl -s http://192.168.1.1:8080/api/device/info | python3 -c "import sys,json; print(json.load(sys.stdin)['deviceId'])"   # cihaz kimliği
+pm2 restart servo-listener --update-env
+pm2 logs servo-listener --lines 30 --nostream | grep -E "WebRTC Hub|SignalR"
+```
+
+Beklenen: `[WebRTC Hub] Bağlandı.` ve `[WebRTC Hub] Cihaz kaydedildi (rascal-...)`. Mevcut `SignalR bağlantısı başarılı.` satırı da görünmeli; servo hub'ı etkilenmez.
+
+**MacBook'tan test (Pi'den farklı bir internet ağında, örn. telefon hotspot'u):** repo Mac'te olmalı; `.env` hub adresini ve Basic kimlik bilgilerini içerir.
+
+```bash
+DEV=rascal-275ecf9ccec0          # cihazınızın kimliği
+node tools/local-client.js --remote --device $DEV online
+node tools/local-client.js --remote --device $DEV --key-file ./pairing.key sweep --seconds 10
+node tools/local-client.js --remote --device $DEV --key-file ./pairing.key camera --sweep --seconds 60
+node tools/local-client.js --remote --device $DEV --key-file ./pairing.key view     # http://127.0.0.1:8090
+```
+
+Beklenen:
+
+- `online` → `çevrimiçi (hub'a kayıtlı)`.
+- `camera`:
+  - `Bağlandı (REMOTE, ..., signaling + ICE + DTLS: <ms>)`.
+  - `ICE yolu: doğrudan (P2P) — cihaz srflx <-> istemci srflx` (ya da `host`/`prflx`).
+  - Kare ve fps satırları.
+- Pi logunda:
+  - Bağlanırken: `[Uzak WebRTC] Oturum açılıyor`, `[Mod] REMOTE -> REMOTE_WEBRTC`, `[Yerel Kamera] Yayın başladı`, `WebRTC bağlantısı kuruldu (..., doğrudan (P2P): srflx <-> srflx)`.
+  - Çıkışta: `REMOTE_WEBRTC -> REMOTE`, ardından VDO.Ninja görüntüsü geri gelmeli.
+- `view`: tarayıcıda "ICE yolu" satırı `doğrudan (P2P)` göstermeli; ayrıca fps, RTT, kayıp paket ve jitter görünür.
+
+**P2P / TURN doğrulama:**
+
+- `relay` görünmüyorsa bağlantı doğrudan P2P'dir. TURN yapılandırılmadığı için şu an `relay` görmeniz beklenmez.
+- Bağlantı kurulamazsa cihaz ~30 sn içinde oturumu kapatır. İstemci şu satırı yazar: `Cihaz oturumu kapattı: ICE_TIMEOUT — ICE bağlantısı kurulamadı: STUN ile doğrudan (P2P) yol bulunamadı — ... TURN yapılandırılmamış`.
+- Bu durumda iki ağdan biri büyük olasılıkla simetrik NAT veya CGNAT arkasındadır. Başka bir ağ (ev Wi-Fi'si ya da başka bir operatör) ile tekrar deneyin. Kalıcı çözüm bir TURN sunucusudur (şu an kapsam dışı).
+
+**Diğer kontroller:**
+
+- Yanlış anahtar: `LOCAL_PAIRING_KEY=$(openssl rand -hex 32) node tools/local-client.js --remote --device $DEV sweep` → `start -> AUTH_FAILED`.
+- REMOTE açıkken yerel `camera` (ya da tersi) → `SESSION_BUSY`; açık oturum kesilmemeli.
+- REMOTE açıkken web uygulamasından SignalR hareketi → servo tepki vermemeli.
+- REMOTE oturumu sırasında Mac'in internetini kesin → ~3 sn içinde `heartbeat zaman aşımı`, ardından `REMOTE_WEBRTC -> REMOTE`.
+
+## 11. İnternet olmadan çalışma
 
 İnterneti **cihazın dışından** kesin (üst modemin WAN bağlantısı); SSH oturumunuz `ap0` üzerinden olmalı.
 
@@ -168,9 +220,9 @@ ping -c 2 -W 2 8.8.8.8 || echo "internet yok"
 pm2 restart servo-listener && pm2 logs servo-listener --lines 30 --nostream   # çökmemeli, "Yerel API Hazır"
 ```
 
-Bilgisayardan adım 7 ve 8'i tekrarlayın; bağlantı süresi internetliyle aynı olmalıdır (STUN sorgusu yapılmaz). İnterneti geri açın; SignalR/VDO.Ninja yeniden bağlanmalı ve adım 6 geçmelidir.
+Bilgisayardan adım 7 ve 8'i tekrarlayın; bağlantı süresi internetliyle aynı olmalıdır (LOCAL'de STUN sorgusu yapılmaz). `REMOTE_WEBRTC_ENABLED=true` ise logda `[WebRTC Hub] Bağlanılamadı` bir kez görünür; bu LOCAL'i etkilemez. İnterneti geri açın; SignalR/VDO.Ninja yeniden bağlanmalı ve adım 6 geçmelidir.
 
-## 11. Geri dönüş
+## 12. Geri dönüş
 
 ```bash
 pm2 stop servo-listener
@@ -202,3 +254,8 @@ pm2 restart servo-listener --update-env
 | 11 | Çıkışta REMOTE'a dönüş, VDO.Ninja görüntüsü geri geliyor | |
 | 12 | İnternetsiz çalışma ve yeniden başlatma | |
 | 13 | Tarayıcı izleyici (Chrome/Safari) bağlanıyor mu? | |
+| 14 | REMOTE: hub kaydı, `online` = çevrimiçi | |
+| 15 | REMOTE: farklı ağdan bağlantı süresi ___ ms, ICE yolu ___ (P2P?) | |
+| 16 | REMOTE: fps ___, RTT ___ ms, kayıp ___, uçtan uca gecikme ___ ms | |
+| 17 | REMOTE bitince VDO.Ninja ve SignalR servo geri geliyor | |
+| 18 | REMOTE kurulamayan ağda anlaşılır ICE hatası | |

@@ -35,6 +35,27 @@ function mode(value, fallback) {
   return MODES.includes(upper) ? upper : fallback;
 }
 
+// "stun:a:3478, stun:b:19302" -> ["stun:a:3478", "stun:b:19302"]; geçersizler atlanır.
+function iceUrls(value, schemes) {
+  return String(value ?? "")
+    .split(",")
+    .map((url) => url.trim())
+    .filter((url) => url && schemes.some((scheme) => url.startsWith(`${scheme}:`)));
+}
+
+// REMOTE WebRTC ICE sunucuları (werift biçimi). TURN yalnızca URL, kullanıcı
+// adı ve parola birlikte verilirse eklenir; bilgiler ASLA loglanmaz.
+// Varsayılan: Google'ın ücretsiz STUN sunucusu. TURN varsayılan olarak yok.
+const DEFAULT_STUN = "stun:stun.l.google.com:19302";
+function remoteIceServers(env) {
+  const stun = iceUrls(env.REMOTE_STUN_URLS ?? DEFAULT_STUN, ["stun"]).map((urls) => ({ urls }));
+  const turnUrls = iceUrls(env.REMOTE_TURN_URLS, ["turn", "turns"]);
+  const username = (env.REMOTE_TURN_USERNAME || "").trim();
+  const credential = env.REMOTE_TURN_PASSWORD || "";
+  const turn = turnUrls.length && username && credential ? turnUrls.map((urls) => ({ urls, username, credential })) : [];
+  return [...stun, ...turn];
+}
+
 // Eşleştirme anahtarı: en az 32 bayt, hex. Değer ASLA loglanmaz.
 function loadPairingKey(env, readFile) {
   let raw = env.LOCAL_PAIRING_KEY;
@@ -125,6 +146,16 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
       pairingKeyError: pairing.error,
     },
 
+    // REMOTE WebRTC (SignalR WebRtcHub signaling + STUN/TURN). Varsayılan kapalı:
+    // açılmadıkça mevcut REMOTE (SignalR + VDO.Ninja) davranışı aynen sürer.
+    // Hub kimlik doğrulaması mevcut SIGNALR_USERNAME / SIGNALR_PASSWORD ile.
+    remoteWebrtc: {
+      enabled: bool(env.REMOTE_WEBRTC_ENABLED, false),
+      hubUrl: (env.WEBRTC_HUB_URL || "").trim() || undefined,
+      iceServers: remoteIceServers(env),
+      turnConfigured: remoteIceServers(env).some((server) => server.urls.startsWith("turn")),
+    },
+
     camera: {
       // Aynı fiziksel kamera; VDO.Ninja ve yerel yayın ortak kullanır (aynı anda değil).
       device: env.CAMERA_DEVICE || "/dev/video0",
@@ -142,4 +173,4 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
   };
 }
 
-module.exports = { loadConfig, loadPairingKey, MODES };
+module.exports = { loadConfig, loadPairingKey, remoteIceServers, MODES };

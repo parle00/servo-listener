@@ -11,7 +11,7 @@
 // Ayrıntılar: docs/LOCAL-PROTOCOL.md
 
 const http = require("node:http");
-const { normalizeIp } = require("./local-session");
+const { normalizeIp } = require("./webrtc-session");
 
 // SDP'ler JSON içinde taşınır (tipik 1-6 KB).
 const MAX_BODY_BYTES = 32 * 1024;
@@ -68,9 +68,10 @@ function createLocalApi({
   const routes = {
     "GET /api/device/info": { handler: () => getDeviceInfo() },
     "GET /api/device/health": { handler: () => getHealth() },
-    "POST /api/session/challenge": { limit: "auth", handler: ({ ip }) => session.createChallenge(ip) },
-    "POST /api/session/start": { limit: "auth", handler: ({ ip, body }) => session.startSession(body, ip) },
-    "POST /api/session/answer": { limit: "auth", handler: ({ ip, body }) => session.acceptAnswer(body, ip) },
+    // Eş kimliği: istemci IP'si (LOCAL imza bağlamı).
+    "POST /api/session/challenge": { limit: "auth", handler: ({ ip }) => session.createChallenge({ kind: "local", ip }) },
+    "POST /api/session/start": { limit: "auth", handler: ({ ip, body }) => session.startSession(body, { kind: "local", ip }) },
+    "POST /api/session/answer": { limit: "auth", handler: ({ ip, body }) => session.acceptAnswer(body, { kind: "local", ip }) },
   };
 
   // ------------------------------------------------------------------ yardımcılar

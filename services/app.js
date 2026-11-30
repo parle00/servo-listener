@@ -2,13 +2,16 @@
 // yalnızca createApp().start() çağırır. Testler donanım bağımlılıklarını
 // (PWM, SignalR, FFmpeg, VDO.Ninja alt süreci) buradan sahteleriyle değiştirir.
 //
-// REMOTE: servo <- SignalR, kamera -> VDO.Ninja (camera.js, değişmedi)
-// LOCAL : servo + kamera -> tek yerel WebRTC bağlantısı (werift), signaling yerel HTTP API
+// REMOTE        : servo <- SignalR, kamera -> VDO.Ninja (camera.js, değişmedi)
+// LOCAL         : servo + kamera -> cihazın WebRTC bağlantısı (werift), signaling yerel HTTP API
+// REMOTE_WEBRTC : aynı WebRTC bağlantısı, signaling SignalR WebRtcHub, STUN/TURN
+//                 (REMOTE_WEBRTC_ENABLED=true ile; oturum yokken REMOTE sürer)
 
 const { createServoController, createSysfsPwm } = require("./servo.service");
 const { createSignalRClient } = require("./signalr.service");
 const { createLocalCamera } = require("./local-camera");
-const { createLocalSession } = require("./local-session");
+const { createWebrtcSession } = require("./webrtc-session");
+const { createWebrtcHub } = require("./webrtc-hub.service");
 const { createRemoteCamera } = require("./remote-camera.service");
 const { createConnectionManager } = require("./connection.service");
 const { createLocalApi } = require("./local-api.service");
@@ -26,7 +29,7 @@ function createApp(config, overrides = {}) {
       pwm: overrides.pwm ?? createSysfsPwm({ chip: config.servo.chip }),
       config: config.servo,
       logger,
-      initialSource: defaultMode === "LOCAL" ? "local" : "signalr",
+      initialSource: defaultMode === "LOCAL" ? "webrtc" : "signalr",
     });
 
   // SignalR LOCAL modda bağlı kalır (durum raporu için) ama hareketleri
@@ -43,7 +46,7 @@ function createApp(config, overrides = {}) {
         if (result.reason === "INACTIVE_SOURCE") {
           if (!ignoredSignalRLogged) {
             ignoredSignalRLogged = true;
-            logger.log("[Mod] LOCAL modda SignalR hareketleri uygulanmıyor.");
+            logger.log("[Mod] WebRTC oturumu (LOCAL / REMOTE_WEBRTC) açıkken SignalR hareketleri uygulanmıyor.");
           }
         } else {
           ignoredSignalRLogged = false;
@@ -76,23 +79,45 @@ function createApp(config, overrides = {}) {
 
   let stopping = false;
   const apiHost = config.local.apiHost;
-  const session = createLocalSession({
+  const remoteWebrtc = config.remoteWebrtc ?? { enabled: false };
+  const SESSION_MODE = { local: "LOCAL", remote: "REMOTE_WEBRTC" };
+  const session = createWebrtcSession({
     pairingKey: config.local.pairingKey,
     deviceId: config.device.id,
     camera: localCamera,
     heartbeatTimeoutMs: config.local.heartbeatTimeoutMs,
     logger,
-    // Oturum = LOCAL mod. Bitince servo son konumunda kalır, varsayılan moda dönülür.
-    onBegin: () => connection.setMode("LOCAL", { reason: "yerel oturum" }),
-    onEnd: () => (stopping ? null : connection.setMode(defaultMode, { reason: "yerel oturum sona erdi" })),
-    onMove: (angles) => servo.applyAngles(angles, "local", { log: false }),
-    iceOptions: {
-      // WebRTC yalnızca AP arayüzünden (yerel API ile aynı adres) aday üretir.
-      ...(apiHost && apiHost !== "0.0.0.0" ? { iceInterfaceAddresses: { udp4: apiHost } } : {}),
-      ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
+    // Oturum açıkken servo yalnızca DataChannel'dan; bitince servo son konumunda
+    // kalır, varsayılan moda (REMOTE: SignalR + VDO.Ninja) dönülür.
+    onBegin: (s) => connection.setMode(SESSION_MODE[s.kind], { reason: `${s.kind === "local" ? "yerel" : "uzak"} WebRTC oturumu` }),
+    onEnd: (reason, s, code) => {
+      hub?.notifySessionEnded(s, reason, code);
+      return stopping ? null : connection.setMode(defaultMode, { reason: "WebRTC oturumu sona erdi" });
     },
+    onMove: (angles) => servo.applyAngles(angles, "webrtc", { log: false }),
+    local: {
+      iceOptions: {
+        // WebRTC yalnızca AP arayüzünden (yerel API ile aynı adres) aday üretir.
+        ...(apiHost && apiHost !== "0.0.0.0" ? { iceInterfaceAddresses: { udp4: apiHost } } : {}),
+        ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
+      },
+    },
+    remote: remoteWebrtc.enabled ? { iceServers: remoteWebrtc.iceServers } : null,
     ...(overrides.sessionOptions ?? {}),
   });
+
+  const hub = remoteWebrtc.enabled
+    ? createWebrtcHub({
+        url: remoteWebrtc.hubUrl,
+        username: config.signalr.username,
+        password: config.signalr.password,
+        deviceId: config.device.id,
+        session,
+        logger,
+        signalR: overrides.signalRModule,
+        ...(overrides.hubOptions ?? {}),
+      })
+    : null;
 
   function getDeviceInfo() {
     return {
@@ -103,6 +128,9 @@ function createApp(config, overrides = {}) {
       transports: {
         REMOTE: { servo: "SIGNALR", video: "WEBRTC_VDO_NINJA" },
         LOCAL: { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "HTTP" },
+        ...(hub
+          ? { REMOTE_WEBRTC: { servo: "WEBRTC_DATACHANNEL", video: "WEBRTC_H264", signaling: "SIGNALR_WEBRTC_HUB", protocol: protocol.REMOTE_PROTOCOL_ID } }
+          : {}),
       },
       connectionMode: connection.getMode(),
       pairingConfigured: Boolean(config.local.pairingKey),
@@ -118,6 +146,9 @@ function createApp(config, overrides = {}) {
       connection: connection.status(),
       servo: { ready: servoStatus.ready, activeSource: servoStatus.activeSource, target: servoStatus.target },
       signalr: signalr.status(),
+      remoteWebrtc: hub
+        ? { enabled: true, hub: hub.status(), stunServers: remoteWebrtc.iceServers.filter((s) => s.urls.startsWith("stun")).length, turnConfigured: remoteWebrtc.turnConfigured }
+        : { enabled: false },
       localApi: api.status(),
       session: session.publicStatus(),
       camera: connection.cameraSummary(),
@@ -150,6 +181,8 @@ function createApp(config, overrides = {}) {
 
     connection.init();
     signalr.start();
+    // Hub bağlantısı arka planda; internet yoksa yeniden dener, LOCAL'i etkilemez.
+    hub?.start();
 
     if (config.local.enabled) api.start();
     else logger.log("[Yerel] LOCAL_ENABLED=false: yerel API kapalı.");
@@ -158,6 +191,7 @@ function createApp(config, overrides = {}) {
   async function stop() {
     stopping = true;
     await api.stop();
+    await hub?.stop();
     await session.shutdown();
     await Promise.allSettled([connection.shutdown(), signalr.stop()]);
     servo.shutdown();
@@ -169,6 +203,7 @@ function createApp(config, overrides = {}) {
     servo,
     signalr,
     session,
+    hub,
     api,
     connection,
     localCamera,

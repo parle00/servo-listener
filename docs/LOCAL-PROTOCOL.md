@@ -4,6 +4,8 @@ Bu doküman mobil uygulamanın (React Native) Rascal cihazına **internet olmada
 
 v1'deki (UDP servo + ham RTP video + imzalı HTTP istekleri) protokolün yerini alır; v1 artık desteklenmez.
 
+İnternet üzerinden aynı WebRTC bağlantısı için bkz. [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md). Medya ve DataChannel'lar ortak; signaling (SignalR WebRtcHub) ve ICE (STUN) farklıdır. LOCAL v2 bundan etkilenmez.
+
 ## 1. Genel bakış
 
 Yerel bağlantı **tek bir WebRTC bağlantısıdır**:
@@ -45,7 +47,7 @@ Cihaz tarafı [werift](https://github.com/shinyoshiaki/werift-webrtc) (MIT) ile 
 - **SDP bütünlüğü:** `serverProof` teklif SDP'sinin SHA-256 özetini, answer `proof`'u da yanıt SDP'sinin özetini kapsar. SDP'ler iki tarafın DTLS parmak izlerini içerdiği için, araya giren biri SDP'yi değiştirip WebRTC bağlantısını ele geçiremez. Bunun sonucunda:
   - Video SRTP ile, servo ve kontrol mesajları DTLS ile şifrelenir ve kimlik doğrulanır. Ayrıca bir mesaj imzası gerekmez.
   - Görüntü v1'den farklı olarak artık **şifrelidir**.
-- **Oturum izolasyonu:** Aynı anda tek oturum vardır; ikinci istemci `409 SESSION_BUSY` alır. Challenge, oturum ve WebRTC ICE çiftleri oturumu açan **istemci IP'sine bağlıdır**. Başka bir IP ile bağlantı kurulamaz.
+- **Oturum izolasyonu:** Aynı anda tek oturum vardır (LOCAL ya da REMOTE); ikinci istemci `409 SESSION_BUSY` alır. İnternet üzerinden gelen istekler açık LOCAL oturumunu kesemez. Challenge, oturum ve WebRTC ICE çiftleri oturumu açan **istemci IP'sine bağlıdır**. Başka bir IP ile bağlantı kurulamaz.
 - **Kaba kuvvete karşı:** Challenge tek kullanımlıktır, 30 sn geçerlidir ve IP'ye bağlıdır. `challenge`, `start` ve `answer` uçları IP başına hız sınırlıdır.
 
 ### 2.1 HMAC metinleri

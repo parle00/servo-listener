@@ -38,7 +38,7 @@ test("varsayılan REMOTE: SignalR aktif, VDO.Ninja başlatılır", async () => {
 test("CONNECTION_MODE=LOCAL ile açılışta VDO.Ninja başlatılmaz", async () => {
   const { connection, servo, events } = await setup({ initialMode: "LOCAL" });
   assert.equal(connection.getMode(), "LOCAL");
-  assert.equal(servo.getActiveSource(), "local");
+  assert.equal(servo.getActiveSource(), "webrtc");
   assert.deepEqual(events, []);
 });
 
@@ -46,13 +46,13 @@ test("REMOTE -> LOCAL: servo kaynağı yerel WebRTC, VDO.Ninja durur, kamera ser
   const { connection, servo, events } = await setup();
   const result = await connection.setMode("LOCAL");
   assert.equal(result.changed, true);
-  assert.equal(servo.getActiveSource(), "local");
+  assert.equal(servo.getActiveSource(), "webrtc");
   assert.deepEqual(events, ["remote:start", "remote:stop", "release-check"]);
   assert.equal(result.camera.lastRelease.released, true);
 
   // LOCAL modda SignalR hareketi uygulanmaz.
   assert.equal(servo.applyAngles({ x: 10, y: 100 }, "signalr").reason, "INACTIVE_SOURCE");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "local").ok, true);
+  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "webrtc").ok, true);
 });
 
 test("LOCAL -> REMOTE: önce yerel yayın durur, serbest kontrolü, sonra VDO.Ninja", async () => {
@@ -64,7 +64,7 @@ test("LOCAL -> REMOTE: önce yerel yayın durur, serbest kontrolü, sonra VDO.Ni
   await connection.setMode("REMOTE");
   assert.deepEqual(events, ["local:stop", "release-check", "remote:start"]);
   assert.equal(servo.getActiveSource(), "signalr");
-  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "local").reason, "INACTIVE_SOURCE");
+  assert.equal(servo.applyAngles({ x: 10, y: 100 }, "webrtc").reason, "INACTIVE_SOURCE");
 });
 
 test("aynı moda geçiş bir şey değiştirmez", async () => {

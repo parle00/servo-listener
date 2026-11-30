@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rascal Yerel İzleyici</title>
+<title>Rascal İzleyici</title>
 <style>
   body { margin: 0; background: #111; color: #eee; font: 14px system-ui, sans-serif; display: flex; flex-wrap: wrap; gap: 16px; padding: 16px; }
   video { width: min(960px, 100%); background: #000; }
@@ -34,7 +34,11 @@ $("connect").onclick = async () => {
   $("connect").disabled = true;
   $("state").textContent = "bağlanıyor...";
   try {
-    pc = new RTCPeerConnection({ iceServers: [] }); // internetsiz: yalnızca yerel ağ
+    // Önce teklif: CLI signaling'i (LOCAL: HTTP, REMOTE: WebRtcHub) ve HMAC'i yapar,
+    // ICE sunucularını da bildirir (LOCAL: yok; REMOTE: STUN ve varsa TURN).
+    const start = await (await fetch("/start", { method: "POST" })).json();
+    if (start.error) throw new Error(start.error);
+    pc = new RTCPeerConnection({ iceServers: start.iceServers ?? [] });
     pc.ontrack = (e) => {
       // Düşük gecikme: oynatıcı tamponunu olabildiğince küçük tut.
       if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0;
@@ -48,10 +52,10 @@ $("connect").onclick = async () => {
         servo = e.channel;
       }
     };
-    pc.onconnectionstatechange = () => ($("state").textContent = pc.connectionState);
+    pc.onconnectionstatechange = () => {
+      $("state").textContent = pc.connectionState + (pc.connectionState === "failed" ? " — ICE yolu bulunamadı (NAT? TURN yok)" : "");
+    };
 
-    const start = await (await fetch("/start", { method: "POST" })).json();
-    if (start.error) throw new Error(start.error);
     await pc.setRemoteDescription(start.offer);
     await pc.setLocalDescription(await pc.createAnswer());
     if (pc.iceGatheringState !== "complete") {
@@ -83,6 +87,11 @@ async function showStats() {
     if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s;
   });
   if (!video) return;
+  // Seçilen ICE çifti: relay yoksa doğrudan (P2P).
+  const local = pair && report.get(pair.localCandidateId);
+  const remote = pair && report.get(pair.remoteCandidateId);
+  const relay = local?.candidateType === "relay" || remote?.candidateType === "relay";
+  const path = pair ? `${relay ? "TURN (relay)" : "doğrudan (P2P)"}  ${local?.candidateType} <-> ${remote?.candidateType}` : "-";
   const jitterMs = video.jitterBufferEmittedCount ? (1000 * video.jitterBufferDelay) / video.jitterBufferEmittedCount : 0;
   $("stats").textContent = [
     `fps            ${video.framesPerSecond ?? "-"}`,
@@ -91,7 +100,9 @@ async function showStats() {
     `donma          ${video.freezeCount ?? "-"}`,
     `kayıp paket    ${video.packetsLost}`,
     `jitter tamponu ${jitterMs.toFixed(1)} ms (ort.)`,
+    `ICE yolu       ${path}`,
     `ağ RTT         ${pair?.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000).toFixed(1) + " ms" : "-"}`,
+    `ağ jitter      ${video.jitter != null ? (video.jitter * 1000).toFixed(1) + " ms" : "-"}`,
     `çözünürlük     ${video.frameWidth ?? "-"}x${video.frameHeight ?? "-"}`,
     "",
     "Not: bunlar alıcı istatistikleridir; uçtan uca",

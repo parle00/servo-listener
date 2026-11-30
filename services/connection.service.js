@@ -1,7 +1,11 @@
-// Çalışma modu (REMOTE / LOCAL) ve kamera kaynağı yönetimi.
+// Çalışma modu ve kamera kaynağı yönetimi.
 //
-// REMOTE: servo <- SignalR,                kamera -> VDO.Ninja (camera.js alt süreci)
-// LOCAL : servo <- yerel WebRTC DataChannel, kamera -> yerel WebRTC (local-camera.js)
+// REMOTE        : servo <- SignalR,             kamera -> VDO.Ninja (camera.js alt süreci)
+// LOCAL         : servo <- WebRTC DataChannel,  kamera -> cihazın WebRTC'si (HTTP signaling)
+// REMOTE_WEBRTC : servo <- WebRTC DataChannel,  kamera -> cihazın WebRTC'si (WebRtcHub signaling)
+//
+// LOCAL ve REMOTE_WEBRTC yalnızca bir oturum açıkken kullanılır; aynı kamera
+// servisini (local-camera.js) paylaşır. VDO.Ninja ile asla aynı anda açık olmaz.
 //
 // Servo kaynağı mod değiştiği anda değişir; iki kaynak aynı anda servoyu
 // süremez. Kamera geçişi sıralıdır: önce mevcut yayın durdurulur, kameranın
@@ -10,7 +14,7 @@
 
 const { waitForDeviceRelease } = require("./device-resource");
 
-const SERVO_SOURCE = { REMOTE: "signalr", LOCAL: "local" };
+const SERVO_SOURCE = { REMOTE: "signalr", LOCAL: "webrtc", REMOTE_WEBRTC: "webrtc" };
 
 class ConnectionError extends Error {
   constructor(code, status, message, details) {
@@ -67,7 +71,7 @@ function createConnectionManager({
 
   function setMode(next, { reason = "istemci isteği" } = {}) {
     if (!SERVO_SOURCE[next]) {
-      return Promise.reject(new ConnectionError("BAD_REQUEST", 400, "mode REMOTE veya LOCAL olmalı."));
+      return Promise.reject(new ConnectionError("BAD_REQUEST", 400, "mode REMOTE, LOCAL veya REMOTE_WEBRTC olmalı."));
     }
 
     return serialize(async () => {
@@ -83,9 +87,12 @@ function createConnectionManager({
       servo.setActiveSource(SERVO_SOURCE[next]);
       logger.log(`[Mod] ${previous} -> ${next} (${reason})`);
 
-      if (next === "LOCAL") {
-        await remoteCamera.stop();
-        await verifyRelease();
+      if (next !== "REMOTE") {
+        // Cihazın kendi WebRTC yayını: önce VDO.Ninja kamerayı bırakmalı.
+        if (previous === "REMOTE") {
+          await remoteCamera.stop();
+          await verifyRelease();
+        }
       } else {
         await localCamera.stop();
         await verifyRelease();
@@ -101,6 +108,7 @@ function createConnectionManager({
     const remote = remoteCamera.status();
     let activeTransport = "NONE";
     if (mode === "LOCAL" && local.streaming) activeTransport = "WEBRTC_LOCAL";
+    else if (mode === "REMOTE_WEBRTC" && local.streaming) activeTransport = "WEBRTC_REMOTE";
     else if (mode === "REMOTE" && remote.enabled) activeTransport = remote.transport;
 
     return {
