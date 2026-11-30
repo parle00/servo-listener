@@ -114,16 +114,43 @@ function start() {
   }
 
   return {
+    // Alt süreç (ve onun FFmpeg'i) gerçekten kapandığında çözülen bir Promise
+    // döndürür. Eski çağrılar dönüş değerini kullanmasa da çalışır.
     stop() {
       stopping = true;
       clearTimeout(restartTimer);
-      if (child && child.exitCode === null) {
+      const proc = child;
+      if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+        return Promise.resolve();
+      }
+
+      return new Promise((resolve) => {
+        let killTimer = null;
+        let giveUpTimer = null;
+        const done = () => {
+          clearTimeout(killTimer);
+          clearTimeout(giveUpTimer);
+          resolve();
+        };
+        proc.once("exit", done);
         try {
-          child.kill("SIGTERM");
+          proc.kill("SIGTERM");
         } catch {
           // kapanırken hata önemli değil
         }
-      }
+        // Alt süreç FFmpeg'i en geç ~2,5 sn'de kapatıp çıkar; çıkmazsa zorla.
+        killTimer = setTimeout(() => {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // önemli değil
+          }
+        }, 3000);
+        giveUpTimer = setTimeout(done, 4000);
+      });
+    },
+    isRunning() {
+      return Boolean(child && child.exitCode === null && child.signalCode === null);
     },
   };
 }
@@ -826,6 +853,7 @@ function runWorker() {
       closeViewer(uuid, "yayın kapatılıyor");
     }
 
+    const proc = ffmpeg;
     stopFfmpeg();
 
     try {
@@ -839,8 +867,17 @@ function runWorker() {
       // önemli değil
     }
 
-    // FFmpeg'in kapanmasına ve "bye" mesajlarının gitmesine kısa süre tanı.
-    setTimeout(() => process.exit(0), 300).unref();
+    // "bye" mesajlarının gitmesine kısa süre tanı. FFmpeg çalışıyorsa kamera
+    // gerçekten serbest kalsın diye onun kapanmasını da bekle (stopFfmpeg
+    // 2 sn'de SIGKILL gönderir); en geç 2,5 sn'de çık.
+    const exitAt = Date.now() + 300;
+    const exit = () => setTimeout(() => process.exit(0), Math.max(0, exitAt - Date.now()));
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      proc.once("close", exit);
+      setTimeout(() => process.exit(0), 2500).unref();
+    } else {
+      exit();
+    }
   }
 
   process.on("SIGINT", shutdown);

@@ -1,1 +1,8 @@
 node_modules/
+
+# Cihaza özel gizli bilgiler (not: .env şu an repoda izleniyor, bkz. README)
+.env
+*.key
+
+# tools/local-client.js çıktısı
+*.sdp
