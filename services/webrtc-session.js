@@ -236,7 +236,7 @@ function createWebrtcSession({
               iceFilterCandidatePair: (pair) => normalizeIp(pair.remoteCandidate?.host) === session.peerKey,
             }
           : { iceServers: transport.iceServers }),
-        ...transport.iceOptions,
+        ...(typeof transport.iceOptions === "function" ? transport.iceOptions() : transport.iceOptions),
       });
       session.pc = pc;
       session.track = camera.track.clone();

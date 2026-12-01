@@ -39,6 +39,9 @@ function testConfig(mutate = () => {}) {
     },
     { readFile: () => { throw new Error("yok"); } },
   );
+  // Test: merkezi dosya yok, ap0 denetimi yok; yedek LOCAL_API_HOST = 127.0.0.1.
+  config.local.apNetworkFile = null;
+  config.local.apInterface = null;
   config.local.apiHost = "127.0.0.1";
   config.local.apiPort = 0;
   config.local.bindRetryMs = 50;

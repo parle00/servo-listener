@@ -7,6 +7,7 @@
 // değerlerdir: 640x480 YUYV @ 30 fps, 1500 kbps).
 
 const crypto = require("node:crypto");
+const { AP_NETWORK_FILE, AP_INTERFACE } = require("./services/ap-network");
 const fs = require("node:fs");
 const os = require("node:os");
 
@@ -92,7 +93,6 @@ function defaultDeviceId(readFile) {
 }
 
 function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
-  const apiHost = (env.LOCAL_API_HOST || "192.168.1.1").trim();
   const pairing = loadPairingKey(env, readFile);
   // "50000-50100": WebRTC UDP portlarını sabit aralıkta tut (isteğe bağlı).
   const portRange = /^(\d{4,5})-(\d{4,5})$/.exec(String(env.LOCAL_WEBRTC_PORT_RANGE ?? "").trim());
@@ -116,7 +116,11 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
 
     local: {
       enabled: bool(env.LOCAL_ENABLED, true),
-      apiHost,
+      // Dinleme adresi her bağlanma denemesinde belirlenir (services/ap-network.js):
+      // merkezi ap-network.conf (AP_ADDRESS) -> LOCAL_API_HOST -> 192.168.50.1.
+      apNetworkFile: AP_NETWORK_FILE,
+      apInterface: AP_INTERFACE,
+      apiHost: (env.LOCAL_API_HOST || "").trim() || undefined,
       apiPort: int(env.LOCAL_API_PORT, 8080, 1, 65535),
       heartbeatTimeoutMs: int(env.CONTROL_HEARTBEAT_TIMEOUT_MS, 3000, 500, 60_000),
       bindRetryMs: int(env.LOCAL_BIND_RETRY_MS, 5000, 500, 600_000),

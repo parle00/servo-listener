@@ -9,7 +9,7 @@ Tek bağlantı altyapısı vardır: cihazın kendi **WebRTC** bağlantısı (wer
 | | LOCAL | REMOTE |
 |---|---|---|
 | Kullanım | Cihazın Wi-Fi ağı, internetsiz | İnternet üzerinden |
-| Signaling | Yerel HTTP API `http://192.168.1.1:8080` | SignalR WebRtcHub `/hubs/webrtc` (yalnızca signaling) |
+| Signaling | Yerel HTTP API `http://<AP adresi>:8080` (varsayılan `192.168.50.1`) | SignalR WebRtcHub `/hubs/webrtc` (yalnızca signaling) |
 | ICE | Yalnızca yerel host adayları; STUN/TURN yok | STUN (varsayılan Google); TURN isteğe bağlı |
 | İmza bağlamı | `rascal-local-v2` | `rascal-remote-v1` |
 
@@ -40,8 +40,8 @@ Referans istemci:
 
 ```bash
 # LOCAL (cihazın Wi-Fi ağında)
-node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key camera --sweep --seconds 30
-node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key view     # tarayıcı izleyici: http://127.0.0.1:8090
+node tools/local-client.js --host 192.168.50.1 --key-file ./pairing.key camera --sweep --seconds 30
+node tools/local-client.js --host 192.168.50.1 --key-file ./pairing.key view     # tarayıcı izleyici: http://127.0.0.1:8090
 
 # REMOTE (farklı ağdan; hub bilgileri .env'den)
 node tools/local-client.js --remote --device rascal-275ecf9ccec0 online
@@ -92,12 +92,20 @@ HTTP API ve HMAC için Node.js'in yerleşik `node:http` ve `node:crypto` modüll
 
 | Port | Protokol | Kullanım |
 |---|---|---|
-| 8080 | TCP | Yerel API (LOCAL signaling), yalnızca `192.168.1.1` |
-| rastgele (ya da `LOCAL_WEBRTC_PORT_RANGE`) | UDP | LOCAL WebRTC (ICE/DTLS/SRTP), yalnızca `192.168.1.1` |
+| 8080 | TCP | Yerel API (LOCAL signaling), yalnızca AP adresi (ap0) |
+| rastgele (ya da `LOCAL_WEBRTC_PORT_RANGE`) | UDP | LOCAL WebRTC (ICE/DTLS/SRTP), yalnızca AP adresi |
 | rastgele | UDP | REMOTE WebRTC (giden; STUN `19302/udp`, P2P medya) |
 | 443 | TCP (giden) | SignalR WebRtcHub |
 
-Yerel API, `192.168.1.1` adresi henüz yoksa (AP geç açıldıysa) çökmez; `LOCAL_BIND_RETRY_MS` aralıklarla yeniden dener.
+### AP adresi
+
+Yerel API tek bir IP'de dinler; `0.0.0.0` kullanılmaz. Adres her bağlanma denemesinde şu sırayla belirlenir:
+
+1. Rascal Device Manager'ın merkezi dosyası `/etc/rascal-device-manager/ap-network.conf` → `AP_ADDRESS=192.168.50.1/24` (IP kısmı alınır). Dosya yalnızca `KEY=value` olarak okunur, çalıştırılmaz.
+2. `LOCAL_API_HOST` ortam değişkeni (dosya yoksa ya da geçersizse).
+3. Varsayılan `192.168.50.1`.
+
+Adresin `ap0` arayüzünde mevcut olduğu doğrulanır. Adres henüz yoksa (AP geç açıldıysa, migration sürüyorsa) ya da bağlanılamıyorsa (`EADDRNOTAVAIL`) servis çökmez; `LOCAL_BIND_RETRY_MS` aralıklarla dosyayı yeniden okuyup tekrar dener. Migration sırasında ap0'da eski ve yeni adres birlikte bulunabilir; API yalnızca merkezi dosyadaki adreste dinler.
 
 ## Yapılandırma (`.env`)
 
@@ -107,7 +115,8 @@ Yerel API, `192.168.1.1` adresi henüz yoksa (AP geç açıldıysa) çökmez; `L
 | `DEVICE_ID` / `DEVICE_NAME` | machine-id özeti / `Rascal-Device` | |
 | `LOCAL_PAIRING_KEY_FILE` / `LOCAL_PAIRING_KEY` | — | Eşleştirme anahtarı (≥ 32 bayt hex); LOCAL ve REMOTE ortak. Yoksa bağlantı kapalıdır. |
 | `LOCAL_ENABLED` | `true` | `false`: yerel API açılmaz |
-| `LOCAL_API_HOST` / `LOCAL_API_PORT` | `192.168.1.1` / `8080` | Yerel API; LOCAL WebRTC adayları da yalnızca bu adresten üretilir |
+| `LOCAL_API_HOST` | — | Yalnızca merkezi `ap-network.conf` yoksa kullanılan yedek adres (bkz. AP adresi) |
+| `LOCAL_API_PORT` | `8080` | Yerel API portu; LOCAL WebRTC adayları da API'nin bağlandığı adresten üretilir |
 | `CONTROL_HEARTBEAT_TIMEOUT_MS` | `3000` | Bu süre mesaj gelmezse oturum kapanır |
 | `LOCAL_BIND_RETRY_MS` | `5000` | Adres yoksa yeniden dinleme aralığı |
 | `LOCAL_WEBRTC_PORT_RANGE` | — | Örn. `50000-50100`; boşsa rastgele UDP portu |

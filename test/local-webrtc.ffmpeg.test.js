@@ -25,6 +25,8 @@ test("gerçek FFmpeg: görüntü WebRTC ile gelir, IDR ~1 sn'de bir, ayar deği�
     { LOCAL_PAIRING_KEY: KEY_HEX, CAMERA_DEVICE: "testsrc", LOCAL_API_HOST: "127.0.0.1", LOCAL_API_PORT: "0" },
     { readFile: () => { throw new Error("yok"); } },
   );
+  config.local.apNetworkFile = null;
+  config.local.apInterface = null;
   const app = createApp(config, {
     logger: silentLogger(),
     pwm: fakePwm(),

@@ -20,7 +20,7 @@
 //             ok tuşlarıyla servo, ICE yolu, RTT/kayıp/jitter, gecikme ölçümü için ms saati)
 //
 // Seçenekler:
-//   --host 192.168.1.1  --api-port 8080  --seconds 10  --client-id cli-test
+//   --host 192.168.50.1 --api-port 8080  --seconds 10  --client-id cli-test
 //   --key-file <dosya>
 //   --remote  --device rascal-xxxxxxxxxxxx  --hub-url https://.../hubs/webrtc
 //   --sweep             camera: görüntü alırken servoları da 50 Hz ile gez
@@ -36,10 +36,11 @@ const path = require("node:path");
 const { RTCPeerConnection, useH264 } = require("werift");
 const protocol = require("../services/protocol");
 const { remoteIceServers } = require("../config");
+const { DEFAULT_AP_ADDRESS } = require("../services/ap-network");
 
 function parseArgs(argv) {
   const opts = {
-    host: "192.168.1.1",
+    host: DEFAULT_AP_ADDRESS,
     apiPort: 8080,
     seconds: 10,
     keyFile: null,

@@ -1,7 +1,7 @@
 // Giriş noktası (PM2: servo-listener).
 //
 // Cihazın kendi WebRTC bağlantısı (werift): H.264 görüntü + servo/control DataChannel'ları.
-//   LOCAL : signaling yerel HTTP API (http://192.168.1.1:8080), internetsiz
+//   LOCAL : signaling yerel HTTP API (AP adresi, varsayılan http://192.168.50.1:8080), internetsiz
 //   REMOTE: signaling SignalR WebRtcHub (internet), STUN / isteğe bağlı TURN
 // Açılışta donanım PWM hazırlanır, yerel API ve hub bağlantısı başlar; kamera
 // yalnızca bir oturum açıkken yayın yapar.

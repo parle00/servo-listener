@@ -16,7 +16,7 @@ Yerel bağlantı **tek bir WebRTC bağlantısıdır**:
 | Servo | DataChannel `servo` (`ordered: false`, `maxRetransmits: 0`) | DTLS ile şifreli; kayıp/geç paket yeniden gönderilmez, en yeni komut geçerli |
 | Kontrol | DataChannel `control` (güvenilir, sıralı) | Heartbeat, kamera ayarı, durum, oturumu kapatma |
 
-Signaling (teklif/yanıt alışverişi) cihazdaki yerel HTTP API ile yapılır: `http://192.168.1.1:8080`.
+Signaling (teklif/yanıt alışverişi) cihazdaki yerel HTTP API ile yapılır: `http://192.168.50.1:8080`. Adres, cihazın AP ağ geçidi adresidir (Rascal Device Manager `AP_ADDRESS`; Wi-Fi'ye bağlanan istemcide DHCP ağ geçidi).
 
 - STUN, TURN veya harici bir signaling sunucusu **yoktur**. İnternet gerekmez.
 - ICE yalnızca yerel ağdaki host adaylarıyla çalışır.
@@ -26,7 +26,7 @@ Cihaz tarafı [werift](https://github.com/shinyoshiaki/werift-webrtc) (MIT) ile 
 ### Akış
 
 ```
-İstemci                                   Cihaz (192.168.1.1:8080)
+İstemci                                   Cihaz (192.168.50.1:8080)
   | GET  /api/device/info                  -> deviceId
   | POST /api/session/challenge            -> challengeId, serverNonce
   | POST /api/session/start  {proof}       -> cihaz LOCAL durumuna geçer, kamerayı açar,
@@ -187,7 +187,7 @@ Answer'ı göndermeden önce ICE toplamanın bitmesini bekleyin (`iceGatheringSt
 
 - **Rol:** Cihaz teklif eder (offerer), istemci yanıtlar.
 - **Medya:** Teklif bir `sendonly` H.264 video izi ve iki DataChannel içerir. İstemci kamera veya mikrofon göndermez.
-- **ICE:** `iceServers: []`. Cihaz yalnızca AP adresinden (`192.168.1.1`) aday üretir; UDP portu rastgeledir, `LOCAL_WEBRTC_PORT_RANGE` ile sabitlenebilir.
+- **ICE:** `iceServers: []`. Cihaz yalnızca AP adresinden (`192.168.50.1`) aday üretir; UDP portu rastgeledir, `LOCAL_WEBRTC_PORT_RANGE` ile sabitlenebilir.
 - **Bağlantı süresi:** Testlerde signaling, ICE ve DTLS 127.0.0.1 üzerinde toplam ~0.2 sn sürdü. Pi ve Wi-Fi'de ölçülmelidir.
 - **Görüntü kodlama:**
   - Kodlayıcı libx264: `ultrafast` + `zerolatency`. B-kare ve lookahead yok; kare kopyalama yok (`-fps_mode passthrough`).
@@ -272,7 +272,7 @@ import { hmac } from "@noble/hashes/hmac";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes, utf8ToBytes, randomBytes } from "@noble/hashes/utils";
 
-const BASE = "http://192.168.1.1:8080";
+const BASE = "http://192.168.50.1:8080";
 const P = "rascal-local-v2";
 const H = (key: Uint8Array, text: string) => bytesToHex(hmac(sha256, key, utf8ToBytes(text)));
 const S = (text: string) => bytesToHex(sha256(utf8ToBytes(text)));
@@ -334,11 +334,11 @@ Görüntü `<RTCView streamURL={stream.toURL()} objectFit="cover" />` ile göste
 
 Not: Teklifteki video izi bir `MediaStream`'e bağlı olmayabilir. `e.streams[0]` boşsa `new MediaStream([e.track])` kullanın.
 
-Android'de cihaz adresine düz HTTP için `android:usesCleartextTraffic="true"` (ya da yalnızca `192.168.1.1` için bir network security config) gerekir. iOS'ta `NSAppTransportSecurity` → `NSAllowsLocalNetworking`, iOS 14+ için ise `NSLocalNetworkUsageDescription` gerekir.
+Android'de cihaz adresine düz HTTP için `android:usesCleartextTraffic="true"` (ya da yalnızca `192.168.50.1` için bir network security config) gerekir. iOS'ta `NSAppTransportSecurity` → `NSAllowsLocalNetworking`, iOS 14+ için ise `NSLocalNetworkUsageDescription` gerekir.
 
 ## 8. Bağlantı modu seçimi (istemci mantığı)
 
-1. Cihazın Wi-Fi ağına bağlıysa `GET http://192.168.1.1:8080/api/device/info` dener (zaman aşımı ~1 sn). Yanıt varsa ve `protocol.version === 2` ise yerel bağlantıyı kurar.
+1. Cihazın Wi-Fi ağına bağlıysa `GET http://192.168.50.1:8080/api/device/info` dener (zaman aşımı ~1 sn). Yanıt varsa ve `protocol.version === 2` ise yerel bağlantıyı kurar.
 2. Aksi halde internet üzerinden REMOTE WebRTC bağlantısını kurar ([REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md)).
 3. Oturum kapanınca cihaz `IDLE` durumuna döner; yeni bağlantı için ayrı bir istek gerekmez.
 

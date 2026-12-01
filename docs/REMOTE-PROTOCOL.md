@@ -297,7 +297,7 @@ Bağlantı kurulduktan sonra hub bağlantısı açık tutulabilir (`session-ende
 
 ## 12. Bağlantı yöntemi seçimi (istemci)
 
-1. Cihazın Wi-Fi'sindeyse ve `http://192.168.1.1:8080/api/device/info` yanıt veriyorsa: **LOCAL** (internetsiz, en düşük gecikme).
+1. Cihazın Wi-Fi'sindeyse ve `http://192.168.50.1:8080/api/device/info` yanıt veriyorsa: **LOCAL** (internetsiz, en düşük gecikme).
 2. Değilse ve `IsDeviceOnline(deviceId)` `true` ise: **REMOTE WebRTC** (bu doküman).
 3. İkisi de başarısızsa cihaz çevrimdışıdır (internet yok ya da hub'a bağlı değil).
 

@@ -36,8 +36,11 @@ node -v                                   # >= 22 olmalı (werift gereksinimi)
 which ffmpeg && ffmpeg -hide_banner -encoders | grep -w libx264
 ls -l /dev/video*
 ls -l ~/.config/servo-listener/pairing.key   # -rw------- ; eşleştirme anahtarı (değişmedi)
-ip -4 addr show ap0                        # 192.168.1.1 görünmeli
+ip -4 addr show ap0                        # AP adresi (migration öncesi 192.168.1.1, sonrası 192.168.50.1)
+cat /etc/rascal-device-manager/ap-network.conf   # AP_ADDRESS=...; servo-listener kullanıcısı okuyabilmeli
 ```
+
+Yerel API adresi bu dosyadaki `AP_ADDRESS`'ten okunur. Dosya yoksa `LOCAL_API_HOST`, o da yoksa `192.168.50.1` kullanılır.
 
 ## 3. Yeni kodun yüklenmesi
 
@@ -80,7 +83,7 @@ Beklenen satırlar:
 
 ```
 Donanım PWM hazır (pwmchip0, 500-2500 µs).
-[Yerel API] Hazır: http://192.168.1.1:8080
+[Yerel API] Hazır: http://192.168.1.1:8080 (adres kaynağı: /etc/rascal-device-manager/ap-network.conf)
 [Durum] IDLE: bağlantı bekleniyor (kamera kapalı).
 [WebRTC Hub] Bağlandı.
 [WebRTC Hub] Cihaz kaydedildi (rascal-...).
@@ -92,14 +95,18 @@ Boştayken kamera süreci çalışmamalı:
 
 ```bash
 pgrep -fl ffmpeg || echo "FFmpeg yok (beklenen)"
-curl -s http://192.168.1.1:8080/api/device/info | python3 -m json.tool   # "state": "IDLE"
+AP=$(sed -n 's/^AP_ADDRESS=\([0-9.]*\)\/.*/\1/p' /etc/rascal-device-manager/ap-network.conf)
+curl -s http://$AP:8080/api/device/info | python3 -m json.tool   # "state": "IDLE"
+sudo ss -ltnp | grep ':8080'                  # yalnızca $AP:8080 olmalı (0.0.0.0 değil)
 ```
 
 ## 6. LOCAL bağlantı testi (bilgisayardan, cihazın Wi-Fi'sinde)
 
+`AP` değişkenini bilgisayarda ayarlayın: migration öncesi `AP=192.168.1.1`, sonrası `AP=192.168.50.1`. Bilgisayarın DHCP ağ geçidi de aynı adrestir.
+
 ```bash
-node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key camera --sweep --seconds 30
-node tools/local-client.js --host 192.168.1.1 --key-file ./pairing.key view     # http://127.0.0.1:8090
+node tools/local-client.js --host $AP --key-file ./pairing.key camera --sweep --seconds 30
+node tools/local-client.js --host $AP --key-file ./pairing.key view     # http://127.0.0.1:8090
 ```
 
 Pi logunda bağlantı sırasında şunlar görülmeli:
@@ -133,7 +140,7 @@ Beklenen:
 
 - **Tek oturum:** LOCAL açıkken REMOTE ile bağlanmayı deneyin (ya da tersi) → `SESSION_BUSY`; açık oturum kesilmemeli.
 - **Heartbeat:** bağlıyken istemciyi `Ctrl+Z` ile dondurun. ~3 sn içinde `heartbeat zaman aşımı` ve `-> IDLE` görülmeli, servolar son konumda kalmalı. Ardından `kill %1`.
-- **Yanlış anahtar:** `LOCAL_PAIRING_KEY=$(openssl rand -hex 32) node tools/local-client.js --host 192.168.1.1 sweep` → `401 AUTH_FAILED`.
+- **Yanlış anahtar:** `LOCAL_PAIRING_KEY=$(openssl rand -hex 32) node tools/local-client.js --host $AP sweep` → `401 AUTH_FAILED`.
 
 ## 9. İnternet olmadan çalışma
 
@@ -149,11 +156,35 @@ pm2 restart servo-listener && pm2 logs servo-listener --lines 30 --nostream
 
 İnterneti geri açın: yeniden başlatma gerekmeden `[WebRTC Hub] Bağlandı.` ve `Cihaz kaydedildi` görülmeli, ardından adım 7 çalışmalıdır.
 
-## 10. Kamera ayarları
+## 10. AP adresi geçişi (192.168.1.1 → 192.168.50.1)
+
+Bu sürüm adresi Device Manager'ın merkezi dosyasından okur. Sıra şöyledir:
+
+1. **Bu sürümü eski adresle yükleyin** (adım 3–5). Dosyada henüz `AP_ADDRESS=192.168.1.1/24` var. Logda `Hazır: http://192.168.1.1:8080 (adres kaynağı: /etc/rascal-device-manager/ap-network.conf)` görülmeli; LOCAL testi (adım 6, `AP=192.168.1.1`) geçmeli.
+2. **Device Manager migration'ını yapın.** Dosya `AP_ADDRESS=192.168.50.1/24` olur. Geçiş sırasında ap0'da iki adres birlikte bulunabilir; API, yeniden başlatılana kadar eski adreste kalır.
+3. **Servisi yeniden başlatın:**
+   ```bash
+   cat /etc/rascal-device-manager/ap-network.conf        # AP_ADDRESS=192.168.50.1/24
+   ip -4 addr show ap0                                    # 192.168.50.1 görünmeli
+   pm2 restart servo-listener --update-env
+   pm2 logs servo-listener --lines 20 --nostream | grep "Yerel API"
+   sudo ss -ltnp | grep ':8080'                           # yalnızca 192.168.50.1:8080
+   ```
+   Beklenen: `Hazır: http://192.168.50.1:8080 (adres kaynağı: ...ap-network.conf)`.
+   - Adres ap0'a henüz gelmediyse logda bir kez `192.168.50.1 AP arayüzünde henüz yok ... yeniden denenecek` görülür. Servis çökmez; adres gelince `Hazır` yazar.
+4. **Doğrulayın:** bilgisayardan `AP=192.168.50.1` ile adım 6. Mobil uygulama da `192.168.50.1:8080`'i kullanmalıdır.
+5. **Geri alma:** Device Manager migration'ı geri alınırsa dosya yeniden `192.168.1.1/24` olur. Ardından `pm2 restart servo-listener --update-env` çalıştırın; API eski adreste dinler.
+
+Notlar:
+
+- Dosya okunamıyor ya da `AP_ADDRESS` geçersizse logda nedeni bir kez yazılır ve `LOCAL_API_HOST` / `192.168.50.1` kullanılır.
+- `.env`'de `LOCAL_API_HOST` artık yoktur; Pi'deki `.env`'de kalmışsa zararsızdır, çünkü merkezi dosya önceliklidir.
+
+## 11. Kamera ayarları
 
 720p/1080p için kamera MJPEG gerektirebilir: `.env` → `LOCAL_CAMERA_INPUT_FORMAT=mjpeg`, `LOCAL_CAMERA_WIDTH/HEIGHT`, sonra `pm2 restart servo-listener --update-env`. Oturum sırasında ayar değiştirmek için: `... camera --resolution 720p`.
 
-## 11. Geri dönüş
+## 12. Geri dönüş
 
 ```bash
 pm2 stop servo-listener
@@ -179,3 +210,6 @@ pm2 restart servo-listener --update-env
 | 6 | Tek oturum: LOCAL ↔ REMOTE birbirini kesmiyor | |
 | 7 | Heartbeat kesilince oturum kapanıyor, servo yerinde | |
 | 8 | İnternetsiz LOCAL; internet gelince hub kendiliğinden kaydoluyor | |
+| 9 | Yerel API adresi merkezi dosyadan (`adres kaynağı: ...ap-network.conf`), yalnızca tek IP'de | |
+| 10 | Migration sonrası `192.168.50.1:8080` erişilebilir, `192.168.1.1:8080` dinlenmiyor | |
+| 11 | Migration geri alınınca restart ile `192.168.1.1:8080` | |

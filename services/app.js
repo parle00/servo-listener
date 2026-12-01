@@ -13,6 +13,7 @@ const { createLocalCamera } = require("./local-camera");
 const { createWebrtcSession } = require("./webrtc-session");
 const { createWebrtcHub } = require("./webrtc-hub.service");
 const { createLocalApi } = require("./local-api.service");
+const { resolveApiHost, addressOnInterface } = require("./ap-network");
 const protocol = require("./protocol");
 
 const pkg = require("../package.json");
@@ -51,7 +52,6 @@ function createApp(config, overrides = {}) {
     stateChangedAt = new Date().toISOString();
   };
 
-  const apiHost = config.local.apiHost;
   const remoteWebrtc = config.remoteWebrtc;
   const session = createWebrtcSession({
     pairingKey: config.local.pairingKey,
@@ -67,10 +67,13 @@ function createApp(config, overrides = {}) {
     },
     onMove: (angles) => servo.applyAngles(angles, { log: false }),
     local: {
-      iceOptions: {
-        // WebRTC yalnızca AP arayüzünden (yerel API ile aynı adres) aday üretir.
-        ...(apiHost && apiHost !== "0.0.0.0" ? { iceInterfaceAddresses: { udp4: apiHost } } : {}),
-        ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
+      // WebRTC yalnızca yerel API'nin bağlandığı AP adresinden aday üretir.
+      iceOptions: () => {
+        const { host, listening } = api.status();
+        return {
+          ...(listening && host ? { iceInterfaceAddresses: { udp4: host } } : {}),
+          ...(config.local.webrtcPortRange ? { icePortRange: config.local.webrtcPortRange } : {}),
+        };
       },
     },
     remote: { iceServers: remoteWebrtc.iceServers },
@@ -133,7 +136,10 @@ function createApp(config, overrides = {}) {
   }
 
   const api = createLocalApi({
-    host: apiHost,
+    // Her bağlanma denemesinde merkezi dosya yeniden okunur; adres ap0'da yoksa beklenir.
+    resolveHost: () =>
+      resolveApiHost({ file: config.local.apNetworkFile, envHost: config.local.apiHost, readFile: overrides.readFile }),
+    isHostReady: (host) => addressOnInterface(host, config.local.apInterface, overrides.networkInterfaces),
     port: config.local.apiPort,
     session,
     getDeviceInfo,

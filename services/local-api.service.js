@@ -1,6 +1,9 @@
 // Yerel HTTP API (node:http, ek bağımlılık yok) — yalnızca bilgi ve WebRTC signaling.
 //
-// Varsayılan: http://192.168.1.1:8080 — yalnızca AP adresinde dinler.
+// Varsayılan: http://192.168.50.1:8080 — yalnızca AP adresinde (tek IP) dinler.
+// Adres her bağlanma denemesinde yeniden belirlenir (ap-network.js: merkezi
+// ap-network.conf -> LOCAL_API_HOST -> 192.168.50.1) ve ap0 üzerinde mevcut
+// olduğu doğrulanır; değilse ya da bağlanılamazsa bindRetryMs aralıkla yeniden denenir.
 //   GET  /api/device/info       cihaz kimliği, protokol (herkese açık)
 //   GET  /api/device/health     durum (herkese açık; sır içermez)
 //   POST /api/session/challenge tek kullanımlık nonce
@@ -44,7 +47,8 @@ function createRateLimiter({ ratePerSec, burst, maxKeys = 256, now }) {
 }
 
 function createLocalApi({
-  host,
+  resolveHost, // () => { host, source, warning? }
+  isHostReady = () => true, // (host) => adres AP arayüzünde mevcut mu
   port,
   session,
   getDeviceInfo,
@@ -59,7 +63,19 @@ function createLocalApi({
   let stopped = true;
   let retryTimer = null;
   let lastError = null;
+  let lastReported = null;
   let boundPort = null;
+  let host = null;
+  let hostSource = null;
+
+  // Aynı hata (aynı adres için) bir kez loglanır; log seli olmaz.
+  function report(code, message) {
+    lastError = code;
+    const key = `${code}@${host}`;
+    if (lastReported === key) return;
+    lastReported = key;
+    logger.error(`[Yerel API] ${message} ${bindRetryMs / 1000} sn aralıklarla yeniden denenecek.`);
+  }
 
   const generalLimit = createRateLimiter({ ratePerSec: 20, burst: 40, now });
   // challenge / start / answer: kaba kuvvet ve gereksiz yükü sınırla.
@@ -170,6 +186,20 @@ function createLocalApi({
     retryTimer = null;
     if (stopped) return;
 
+    // Merkezi yapılandırma her denemede yeniden okunur.
+    const resolved = resolveHost();
+    host = resolved.host;
+    hostSource = resolved.source;
+    if (resolved.warning && lastReported !== `warn:${resolved.warning}`) {
+      lastReported = `warn:${resolved.warning}`;
+      logger.error(`[Yerel API] ${resolved.warning} Kullanılan: ${host} (${hostSource}).`);
+    }
+    if (!isHostReady(host)) {
+      report("AP_ADDRESS_NOT_READY", `${host} AP arayüzünde henüz yok (kaynak: ${hostSource}).`);
+      scheduleRetry();
+      return;
+    }
+
     const s = createServer((req, res) => {
       handle(req, res).catch((error) => {
         if (!res.headersSent) sendError(res, error);
@@ -184,8 +214,6 @@ function createLocalApi({
     server = s;
 
     s.on("error", (error) => {
-      const first = lastError !== error.code;
-      lastError = error.code ?? error.message;
       listening = false;
       try {
         s.close();
@@ -194,20 +222,16 @@ function createLocalApi({
       }
       if (server === s) server = null;
       if (stopped) return;
-      if (first) {
-        logger.error(
-          `[Yerel API] ${host}:${port} dinlenemiyor (${error.code ?? error.message}). ` +
-            `${bindRetryMs / 1000} sn aralıklarla yeniden denenecek.`,
-        );
-      }
+      report(error.code ?? error.message, `${host}:${port} dinlenemiyor (${error.code ?? error.message}).`);
       scheduleRetry();
     });
 
     s.listen(port, host, () => {
       listening = true;
       lastError = null;
+      lastReported = null;
       boundPort = s.address().port;
-      logger.log(`[Yerel API] Hazır: http://${host}:${boundPort}`);
+      logger.log(`[Yerel API] Hazır: http://${host}:${boundPort} (adres kaynağı: ${hostSource})`);
     });
   }
 
@@ -232,7 +256,7 @@ function createLocalApi({
   }
 
   function status() {
-    return { listening, host, port: boundPort ?? port, error: listening ? null : lastError };
+    return { listening, host, hostSource, port: boundPort ?? port, error: listening ? null : lastError };
   }
 
   return { start, stop, status, ApiError };
