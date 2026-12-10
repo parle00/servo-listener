@@ -196,6 +196,92 @@ test("kapanışta FFmpeg sonlandırılır, yeni başlatma reddedilir", async () 
   await assert.rejects(camera.start(), { code: "SHUTTING_DOWN" });
 });
 
+// ------------------------------------------------------------------ kamera kaynağı (usb | rtsp)
+
+const RTSP_URL = "rtsp://192.168.1.1:7070/webcam";
+
+test("RTSP kaynağı: -rtsp_transport udp, -i öncesinde; V4L2 seçenekleri yok; çıkış USB ile aynı", () => {
+  const rtsp = ffmpegArgs({ ...SETTINGS, device: "/dev/video0", source: "rtsp", rtspUrl: RTSP_URL }, 40000);
+  const usb = ffmpegArgs({ ...SETTINGS, device: "/dev/video0", source: "usb" }, 40000);
+  const joined = rtsp.join(" ");
+  assert.match(joined, /-rtsp_transport udp -fflags nobuffer -flags low_delay -i rtsp:\/\/192\.168\.1\.1:7070\/webcam -an/);
+  assert.ok(rtsp.indexOf("-rtsp_transport") < rtsp.indexOf("-i"));
+  for (const v4l2Only of ["-f v4l2", "-input_format", "-framerate", "-video_size", "/dev/video0"]) {
+    assert.ok(!joined.includes(v4l2Only), `${v4l2Only} RTSP'ye uygulanmamalı`);
+  }
+  // FFmpeg -> H.264 -> RTP çıkışı iki kaynakta da aynı.
+  assert.deepEqual(rtsp.slice(rtsp.indexOf("-an")), usb.slice(usb.indexOf("-an")));
+  // Kaynak verilmezse USB (eski davranış).
+  assert.deepEqual(ffmpegArgs({ ...SETTINGS, device: "/dev/video0" }, 40000), usb);
+});
+
+test("RTSP kaynağı: USB aygıt denetimi atlanır, FFmpeg URL ile başlar; URL durum yanıtında yok", async () => {
+  const { camera, spawn } = makeCamera({
+    source: "rtsp",
+    rtspUrl: "rtsp://admin:secret@192.168.1.1:7070/webcam",
+    deviceExists: false, // USB kamera takılı değil
+    holders: [{ pid: 1, name: "başka" }],
+  });
+  const status = await camera.start();
+  assert.equal(status.state, "running");
+  assert.equal(status.source, "rtsp");
+  assert.ok(spawn.children[0].args.includes("rtsp://admin:secret@192.168.1.1:7070/webcam"));
+  assert.ok(!JSON.stringify(camera.status()).includes("secret"), "kimlik bilgisi durum yanıtında olmamalı");
+  assert.ok(!JSON.stringify(camera.status()).includes("rtsp://"), "URL durum yanıtında olmamalı");
+  await camera.shutdown();
+});
+
+test("RTSP: FFmpeg hata metnindeki URL kimlik bilgileri gizlenir", async () => {
+  const { camera, logger } = makeCamera({
+    source: "rtsp",
+    rtspUrl: "rtsp://admin:secret@192.168.1.1:7070/webcam",
+    spawn: createFakeSpawn({ exitImmediately: { code: 1, stderr: "rtsp://admin:secret@192.168.1.1:7070/webcam: Connection refused" } }),
+  });
+  await assert.rejects(camera.start(), (error) => {
+    assert.equal(error.code, "START_FAILED");
+    assert.match(error.message, /rtsp:\/\/\*\*\*@192\.168\.1\.1:7070\/webcam: Connection refused/);
+    assert.ok(!error.message.includes("secret"));
+    return true;
+  });
+  assert.ok(!logger.errors.join(" ").includes("secret"));
+  await camera.shutdown();
+});
+
+test("geçersiz kaynak ya da boş RTSP URL: anlaşılır hata, FFmpeg açılmaz, yeniden denenmez", async () => {
+  for (const [options, expected] of [
+    [{ source: "wifi" }, /LOCAL_CAMERA_SOURCE geçersiz: "wifi". Geçerli değerler: usb, rtsp\./],
+    [{ source: "rtsp", rtspUrl: "" }, /LOCAL_CAMERA_SOURCE=rtsp için LOCAL_CAMERA_RTSP_URL gerekli/],
+    [{ source: "rtsp", rtspUrl: "http://192.168.1.1:7070/webcam" }, /LOCAL_CAMERA_RTSP_URL geçersiz/],
+  ]) {
+    const { camera, spawn, logger } = makeCamera(options);
+    assert.ok(logger.errors.some((line) => expected.test(line)), "açılışta loglanmalı");
+    await assert.rejects(camera.start(), (error) => {
+      assert.equal(error.code, "CAMERA_CONFIG_INVALID");
+      assert.match(error.message, expected);
+      return true;
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(spawn.children.length, 0);
+    assert.equal(camera.status().state, "error");
+    assert.equal(camera.status().lastError.code, "CAMERA_CONFIG_INVALID");
+    await camera.shutdown();
+  }
+});
+
+test("kaynak .env'den okunur (varsayılan usb) ve LOCAL ile REMOTE'un ortak kamera servisine geçer", () => {
+  const { loadConfig } = require("../config");
+  const { createApp } = require("../services/app");
+  const { fakePwm, fakeSignalRModule } = require("./helpers");
+  const load = (env) => loadConfig(env, { readFile: () => { throw new Error("yok"); } });
+  assert.equal(load({}).camera.source, "usb");
+  assert.equal(load({}).camera.rtspUrl, "");
+  const config = load({ LOCAL_CAMERA_SOURCE: " RTSP ", LOCAL_CAMERA_RTSP_URL: ` ${RTSP_URL} ` });
+  assert.equal(config.camera.source, "rtsp");
+  assert.equal(config.camera.rtspUrl, RTSP_URL);
+  const app = createApp(config, { logger: silentLogger(), pwm: fakePwm(), signalRModule: fakeSignalRModule() });
+  assert.equal(app.localCamera.status().source, "rtsp");
+});
+
 // ------------------------------------------------------------------ aygıt kullanımı
 
 test("findDeviceHolders: /proc taraması (sahte /proc)", async () => {

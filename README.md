@@ -124,10 +124,12 @@ Adresin `ap0` arayüzünde mevcut olduğu doğrulanır. Adres henüz yoksa (AP g
 | `SIGNALR_USERNAME` / `SIGNALR_PASSWORD` | — | Hub Basic kimlik doğrulaması |
 | `REMOTE_STUN_URLS` | `stun:stun.l.google.com:19302` | Virgülle ayrılmış; boş = STUN yok |
 | `REMOTE_TURN_URLS`, `REMOTE_TURN_USERNAME`, `REMOTE_TURN_PASSWORD` | — | İsteğe bağlı TURN; üçü birlikte verilmezse kullanılmaz |
-| `CAMERA_DEVICE` | `/dev/video0` | |
-| `LOCAL_CAMERA_WIDTH` / `HEIGHT` / `FPS` | `640` / `480` / `30` | Ortak kamera yayını (LOCAL ve REMOTE) |
+| `LOCAL_CAMERA_SOURCE` | `usb` | Kamera kaynağı: `usb` (USB/V4L2, `CAMERA_DEVICE`) ya da `rtsp` (Wi-Fi kamera). Servis yeniden başlatılınca geçerli olur; otomatik geçiş yok. Geçersiz değerde kamera anlaşılır bir hatayla başlamaz. |
+| `LOCAL_CAMERA_RTSP_URL` | — | `rtsp` için zorunlu, ör. `rtsp://192.168.1.1:7070/webcam`. RTSP/UDP (`-rtsp_transport udp`) ile okunur; çözünürlük ve kare hızı kameradan gelir. Loglarda ve durum yanıtında URL kimlik bilgileri gösterilmez. |
+| `CAMERA_DEVICE` | `/dev/video0` | USB kaynağı için V4L2 aygıtı |
+| `LOCAL_CAMERA_WIDTH` / `HEIGHT` / `FPS` | `640` / `480` / `30` | Ortak kamera yayını (LOCAL ve REMOTE). `rtsp`'de giriş boyutu/kare hızı kameradandır; FPS yalnızca anahtar kare aralığı hesabında kullanılır. |
 | `LOCAL_CAMERA_BITRATE` | `1500` | kbps |
-| `LOCAL_CAMERA_INPUT_FORMAT` | `yuyv422` | V4L2 giriş biçimi (720p+ için genellikle `mjpeg`) |
+| `LOCAL_CAMERA_INPUT_FORMAT` | `yuyv422` | V4L2 giriş biçimi (720p+ için genellikle `mjpeg`); yalnızca `usb` |
 | `LOCAL_CAMERA_KEYFRAME_MS` | `1000` | IDR aralığı |
 | `FFMPEG_PATH` | `ffmpeg` | |
 

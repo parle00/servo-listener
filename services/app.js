@@ -38,6 +38,8 @@ function createApp(config, overrides = {}) {
     createLocalCamera({
       settings: config.camera.local,
       device: config.camera.device,
+      source: config.camera.source,
+      rtspUrl: config.camera.rtspUrl,
       ffmpegPath: config.camera.ffmpegPath,
       logger,
       ...(overrides.localCameraOptions ?? {}),

@@ -144,6 +144,10 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
 
     camera: {
       // LOCAL ve REMOTE oturumları aynı kamera servisini kullanır (aynı anda tek oturum).
+      // Kamera kaynağı: usb (varsayılan, USB/V4L2) | rtsp (Wi-Fi kamera, LOCAL_CAMERA_RTSP_URL).
+      // Geçersiz değer olduğu gibi aktarılır; kamera servisi anlaşılır bir hatayla başlamaz.
+      source: String(env.LOCAL_CAMERA_SOURCE ?? "").trim().toLowerCase() || "usb",
+      rtspUrl: String(env.LOCAL_CAMERA_RTSP_URL ?? "").trim(),
       device: env.CAMERA_DEVICE || "/dev/video0",
       ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
       local: {

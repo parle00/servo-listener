@@ -182,6 +182,26 @@ Notlar:
 
 ## 11. Kamera ayarları
 
+**Kamera kaynağı (USB ya da Wi-Fi/RTSP).** `.env`'de seçilir ve servis yeniden başlatılınca geçerli olur; otomatik geçiş yoktur. LOCAL ve REMOTE oturumları aynı kaynağı kullanır.
+
+```bash
+# Wi-Fi kamera (RTSP/UDP, 640x352 MJPEG):
+LOCAL_CAMERA_SOURCE=rtsp
+LOCAL_CAMERA_RTSP_URL=rtsp://192.168.1.1:7070/webcam
+# USB kamera (varsayılan): LOCAL_CAMERA_SOURCE=usb  (ya da satırı silin)
+```
+
+```bash
+pm2 restart servo-listener --update-env
+# Bir oturum açıldığında logda: "[Kamera] Yayın başladı (RTSP/UDP rtsp://192.168.1.1:7070/webcam -> libx264, ...)"
+```
+
+Değer geçersizse ya da URL boşsa logda açılışta `[Kamera] LOCAL_CAMERA_SOURCE geçersiz ...` / `... LOCAL_CAMERA_RTSP_URL gerekli ...` görülür. Bu durumda kamera başlamaz (`camera.lastError.code = CAMERA_CONFIG_INVALID`) ama servo kontrolü çalışır.
+
+RTSP kamerasını servisten bağımsız denemek için: `ffplay -rtsp_transport udp -fflags nobuffer -flags low_delay rtsp://192.168.1.1:7070/webcam`.
+
+**USB kamera ayarları.**
+
 720p/1080p için kamera MJPEG gerektirebilir: `.env` → `LOCAL_CAMERA_INPUT_FORMAT=mjpeg`, `LOCAL_CAMERA_WIDTH/HEIGHT`, sonra `pm2 restart servo-listener --update-env`. Oturum sırasında ayar değiştirmek için: `... camera --resolution 720p`.
 
 ## 12. Geri dönüş
