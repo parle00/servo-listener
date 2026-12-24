@@ -27,6 +27,7 @@ Mobil entegrasyon protokolleri (React Native örnekleri ve test vektörleri dahi
 - İnternet üzerinden: **[docs/REMOTE-PROTOCOL.md](docs/REMOTE-PROTOCOL.md)** (güvenlik riskleri dahil)
 
 Raspberry Pi kurulum ve test adımları: **[docs/RASPBERRY-PI-DEPLOYMENT.md](docs/RASPBERRY-PI-DEPLOYMENT.md)**
+Wi-Fi kamera (CORBY CX034, ayrı USB Wi-Fi adaptörü, NetworkManager): **[docs/WIFI-CAMERA.md](docs/WIFI-CAMERA.md)**
 
 ## Başlatma ve test
 
@@ -53,7 +54,7 @@ node tools/local-client.js --remote --device rascal-275ecf9ccec0 --key-file ./pa
 ```
 LOCAL :  HTTP (local-api.service.js) ──────────┐  challenge / start / answer (HMAC)
 REMOTE:  SignalR WebRtcHub (webrtc-hub.service) ┴─► webrtc-session.js (tek oturum)
-         werift RTCPeerConnection ──┬─ video:     local-camera.js: FFmpeg libx264 ─RTP(127.0.0.1)─► izi
+         werift RTCPeerConnection ──┬─ video:     kamera kaynağı (USB/V4L2 | Wi-Fi RTSP) ─► local-camera.js: FFmpeg libx264 ─RTP(127.0.0.1)─► izi
                                     ├─ "servo":   DataChannel ─► servo.applyAngles() ─► donanım PWM (GPIO12/13)
                                     └─ "control": DataChannel (heartbeat, kamera ayarı, durum, bye)
 ```
@@ -67,10 +68,12 @@ services/
   webrtc-session.js          eşleştirme, WebRTC bağlantısı, DataChannel'lar, heartbeat (LOCAL + REMOTE)
   webrtc-hub.service.js      REMOTE signaling: SignalR WebRtcHub (kayıt, mesaj yönlendirme)
   local-api.service.js       yerel HTTP API (bilgi + LOCAL signaling)
-  local-camera.js            ortak kamera: FFmpeg (libx264) -> werift video izi
+  local-camera.js            ortak kamera servisi: FFmpeg süreci (libx264) -> werift video izi
+  camera-source.js           kamera kaynakları: usb (V4L2), wifi (USB Wi-Fi adaptörü; corby / rtsp), giriş ve hazırlık denetimleri
   device-resource.js         /dev/video0'ı tutan süreçleri bulur (sonlandırmaz)
   protocol.js                HMAC metinleri (LOCAL v2 ve REMOTE v1 bağlamları)
 tools/local-client.js        referans istemci (werift; LOCAL ve --remote) ve test aracı
+deploy/wifi-camera/          Wi-Fi kamera NetworkManager scriptleri (setup / check / rollback; servo-listener'dan bağımsız, root)
 tools/viewer.html            tarayıcı izleyici (ICE yolu, istatistik, gecikme ölçümü için ms saati)
 test/                        node:test testleri
 ```
@@ -124,9 +127,15 @@ Adresin `ap0` arayüzünde mevcut olduğu doğrulanır. Adres henüz yoksa (AP g
 | `SIGNALR_USERNAME` / `SIGNALR_PASSWORD` | — | Hub Basic kimlik doğrulaması |
 | `REMOTE_STUN_URLS` | `stun:stun.l.google.com:19302` | Virgülle ayrılmış; boş = STUN yok |
 | `REMOTE_TURN_URLS`, `REMOTE_TURN_USERNAME`, `REMOTE_TURN_PASSWORD` | — | İsteğe bağlı TURN; üçü birlikte verilmezse kullanılmaz |
-| `LOCAL_CAMERA_SOURCE` | `usb` | Kamera kaynağı: `usb` (USB/V4L2, `CAMERA_DEVICE`) ya da `rtsp` (Wi-Fi kamera). Servis yeniden başlatılınca geçerli olur; otomatik geçiş yok. Geçersiz değerde kamera anlaşılır bir hatayla başlamaz. |
-| `LOCAL_CAMERA_RTSP_URL` | — | `rtsp` için zorunlu, ör. `rtsp://192.168.1.1:7070/webcam`. RTSP/UDP (`-rtsp_transport udp`) ile okunur; çözünürlük ve kare hızı kameradan gelir. Loglarda ve durum yanıtında URL kimlik bilgileri gösterilmez. |
-| `CAMERA_DEVICE` | `/dev/video0` | USB kaynağı için V4L2 aygıtı |
+| `CAMERA_TYPE` | `usb` | Kamera kaynağı: `usb` (USB/V4L2) ya da `wifi` (ayrı USB Wi-Fi adaptörü üzerinden Wi-Fi kamera, bkz. [docs/WIFI-CAMERA.md](docs/WIFI-CAMERA.md)). Servis yeniden başlatılınca geçerli olur; otomatik geçiş yok. Geçersiz değerde kamera anlaşılır bir hatayla başlamaz. |
+| `USB_CAMERA_DEVICE` | `/dev/video0` | USB kamera V4L2 aygıtı (`CAMERA_DEVICE` de geçerli) |
+| `WIFI_CAMERA_INTERFACE`, `WIFI_CAMERA_MAC` | — | Kamera Wi-Fi adaptörü; MAC verilirse adaptör arayüz adı değişse de MAC ile bulunur. `wifi` için en az biri zorunlu |
+| `WIFI_CAMERA_HOST` | — | Kameranın IP adresi (`wifi` için zorunlu) |
+| `WIFI_CAMERA_PROTOCOL` | `corby` | `corby`: CORBY CX034, RTSP/UDP MJPEG (`rtsp://<host>:7070/webcam`); `rtsp`: `LOCAL_CAMERA_RTSP_URL` ile genel RTSP |
+| `WIFI_CAMERA_RECONNECT_INTERVAL_MS` | `3000` | Kamera/adaptör hazır değilken ilk yeniden deneme aralığı (katlanarak en fazla 15 sn) |
+| `WIFI_CAMERA_CONNECTION_TIMEOUT_MS` | `5000` | Kameraya bağlantı denetimi zaman aşımı |
+| `LOCAL_CAMERA_SOURCE`, `LOCAL_CAMERA_RTSP_URL` | `usb`, — | Eski seçim (`CAMERA_TYPE` yoksa geçerli): `rtsp` ağ denetimi olmadan doğrudan RTSP/UDP adresini okur. URL kimlik bilgileri loglanmaz |
+| `CAMERA_DEVICE` | `/dev/video0` | Eski ad; `USB_CAMERA_DEVICE` önceliklidir |
 | `LOCAL_CAMERA_WIDTH` / `HEIGHT` / `FPS` | `640` / `480` / `30` | Ortak kamera yayını (LOCAL ve REMOTE). `rtsp`'de giriş boyutu/kare hızı kameradandır; FPS yalnızca anahtar kare aralığı hesabında kullanılır. |
 | `LOCAL_CAMERA_BITRATE` | `1500` | kbps |
 | `LOCAL_CAMERA_INPUT_FORMAT` | `yuyv422` | V4L2 giriş biçimi (720p+ için genellikle `mjpeg`); yalnızca `usb` |

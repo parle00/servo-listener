@@ -1,10 +1,13 @@
-// Ortak kamera kaynağı (LOCAL ve REMOTE oturumları): kamera -> FFmpeg
+// Ortak kamera servisi (LOCAL ve REMOTE oturumları): kamera kaynağı -> FFmpeg
 // (libx264, RTP) -> werift video izi. Yalnızca bir oturum açıkken çalışır.
 //
-// Kaynak .env'den seçilir (servis yeniden başlatılınca geçerli olur; otomatik geçiş yok):
-//   LOCAL_CAMERA_SOURCE=usb  (varsayılan) USB/V4L2 kamera: CAMERA_DEVICE ve LOCAL_CAMERA_* ayarları
-//   LOCAL_CAMERA_SOURCE=rtsp Wi-Fi kamera: LOCAL_CAMERA_RTSP_URL, RTSP/UDP (-rtsp_transport udp).
-//                            Çözünürlük ve kare hızı kameradan gelir; V4L2 seçenekleri uygulanmaz.
+// Kaynak .env'den seçilir (servis yeniden başlatılınca geçerli olur; otomatik geçiş yok);
+// girişin ayrıntıları ve kaynağa özgü hazırlık denetimleri camera-source.js'tedir:
+//   CAMERA_TYPE=usb  (varsayılan) USB/V4L2 kamera
+//   CAMERA_TYPE=wifi Wi-Fi kamera (ayrı USB Wi-Fi adaptörü; ör. CORBY CX034, RTSP/UDP MJPEG)
+//   (eski) LOCAL_CAMERA_SOURCE=usb|rtsp — CAMERA_TYPE tanımlı değilse geçerlidir.
+// Süreç yönetimi (tek FFmpeg, yeniden deneme + geri çekilme, takılma bekçisi,
+// kapanışta temizlik) kaynaktan bağımsızdır.
 //
 // FFmpeg yalnızca H.264 kodlar ve RTP paketlerini 127.0.0.1'deki bir sokete
 // gönderir; paketler değiştirilmeden werift MediaStreamTrack'e yazılır.
@@ -24,6 +27,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const { MediaStreamTrack, RtpPacket } = require("werift");
 const { findDeviceHolders } = require("./device-resource");
+const { CameraError, createCameraSource, redactCredentials, rtspInputArgs, usbInputArgs } = require("./camera-source");
 
 const LOG = "[Kamera]";
 
@@ -31,74 +35,19 @@ const LOG = "[Kamera]";
 // açılışta önceki çalışmadan kalanlar temizlenir (cleanupStale).
 const FFMPEG_MARKER = "rascal-local-camera";
 
-const CAMERA_SOURCES = ["usb", "rtsp"];
-
 const RESOLUTIONS = {
   "480p": { width: 640, height: 480 },
   "720p": { width: 1280, height: 720 },
   "1080p": { width: 1920, height: 1080 },
 };
 
-class CameraError extends Error {
-  constructor(code, message, details) {
-    super(message);
-    this.code = code;
-    if (details) this.details = details;
-  }
-}
 
-// Kaynak yapılandırması geçerli mi? Geçersizse anlaşılır bir hata metni döner.
-// (URL hata metnine yazılmaz: içinde kullanıcı adı/parola olabilir.)
-function checkSource({ source, rtspUrl }) {
-  if (!CAMERA_SOURCES.includes(source)) {
-    return `LOCAL_CAMERA_SOURCE geçersiz: "${source}". Geçerli değerler: ${CAMERA_SOURCES.join(", ")}.`;
-  }
-  if (source === "rtsp") {
-    if (!rtspUrl) {
-      return "LOCAL_CAMERA_SOURCE=rtsp için LOCAL_CAMERA_RTSP_URL gerekli (ör. rtsp://192.168.1.1:7070/webcam).";
-    }
-    let url = null;
-    try {
-      url = new URL(rtspUrl);
-    } catch {
-      // aşağıda raporlanır
-    }
-    if (!url || !["rtsp:", "rtsps:"].includes(url.protocol) || !url.hostname) {
-      return "LOCAL_CAMERA_RTSP_URL geçersiz: rtsp://adres:port/yol biçiminde olmalı.";
-    }
-  }
-  return null;
-}
-
-// Log ve hata metinlerinde URL içindeki kullanıcı adı/parolayı gizle.
-function redactCredentials(text) {
-  return String(text).replace(/(rtsps?:\/\/)[^/@\s]+@/gi, "$1***@");
-}
-
-function ffmpegArgs(settings, rtpPort) {
-  const { device, width, height, fps, bitrateKbps, inputFormat, keyframeIntervalMs, source = "usb", rtspUrl } = settings;
+// input: kaynağın FFmpeg giriş argümanları (camera-source.js). Verilmezse eski
+// settings.source / settings.device alanlarından türetilir.
+function ffmpegArgs(settings, rtpPort, input) {
+  const { fps, bitrateKbps, keyframeIntervalMs } = settings;
   const keyframeSec = Math.max(0.1, keyframeIntervalMs / 1000);
-  const input =
-    source === "rtsp"
-      ? [
-          // Wi-Fi kamera: RTSP/UDP. Yalnızca genel düşük gecikme seçenekleri; V4L2 seçeneği yok.
-          "-rtsp_transport", "udp",
-          "-fflags", "nobuffer",
-          "-flags", "low_delay",
-          "-i", rtspUrl,
-        ]
-      : device === "testsrc"
-      ? ["-re", "-f", "lavfi", "-i", `testsrc=size=${width}x${height}:rate=${fps}`]
-      : [
-          "-f", "v4l2",
-          "-thread_queue_size", "4",
-          ...(inputFormat && inputFormat !== "auto" ? ["-input_format", inputFormat] : []),
-          "-framerate", String(fps),
-          "-video_size", `${width}x${height}`,
-          "-fflags", "nobuffer",
-          "-flags", "low_delay",
-          "-i", device,
-        ];
+  input ??= settings.source === "rtsp" ? rtspInputArgs(settings.rtspUrl) : usbInputArgs(settings);
 
   return [
     "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
@@ -154,9 +103,12 @@ function validateSettings(input, current) {
 
 function createLocalCamera({
   settings: initialSettings,
+  cameraConfig, // config.camera (CAMERA_TYPE, wifi, ...) — yoksa device/source/rtspUrl
   device,
-  source = "usb", // usb | rtsp
+  source = "usb", // eski: usb | rtsp
   rtspUrl = "",
+  cameraSource: injectedSource,
+  sourceDeps = {}, // testler: Wi-Fi kaynağının ağ denetimleri için sahteler
   ffmpegPath = "ffmpeg",
   logger = console,
   createTrack = () => new MediaStreamTrack({ kind: "video" }),
@@ -170,13 +122,15 @@ function createLocalCamera({
   stallTimeoutMs = 5000,
   stopGraceMs = 1500,
 }) {
-  let settings = { keyframeIntervalMs: 1000, ...initialSettings, device, source, rtspUrl };
+  let settings = { keyframeIntervalMs: 1000, ...initialSettings };
   const track = createTrack();
-  // Kaynak ayarı hatalıysa kamera başlatılmaz (otomatik USB/RTSP geçişi yok).
-  const configError = checkSource({ source, rtspUrl });
+  const cameraSource =
+    injectedSource ??
+    createCameraSource(cameraConfig ?? { source, rtspUrl, device }, { deviceExists, findHolders, ...sourceDeps });
+  // Kaynak ayarı hatalıysa kamera başlatılmaz (otomatik kaynak geçişi yok).
+  const configError = cameraSource.configError;
   if (configError) logger.error(LOG, `${configError} Kamera görüntüsü kullanılamaz.`);
-  const describeSource = () =>
-    source === "rtsp" ? `RTSP/UDP ${redactCredentials(rtspUrl)}` : `USB ${device}`;
+  const retryBaseMs = cameraSource.retryBaseMs ?? 2000;
 
   let socket = null;
   let socketPort = null;
@@ -185,7 +139,7 @@ function createLocalCamera({
   let state = "idle"; // idle | starting | running | restarting | error
   let lastError = null;
   let retryTimer = null;
-  let retryDelay = 2000;
+  let retryDelay = retryBaseMs;
   let closed = false;
   let queue = Promise.resolve();
   let sourceChanged = true;
@@ -252,7 +206,9 @@ function createLocalCamera({
     return new Promise((resolve, reject) => {
       let child;
       try {
-        child = spawnImpl(ffmpegPath, ffmpegArgs(settings, port), { stdio: ["ignore", "ignore", "pipe"] });
+        child = spawnImpl(ffmpegPath, ffmpegArgs(settings, port, cameraSource.inputArgs(settings)), {
+          stdio: ["ignore", "ignore", "pipe"],
+        });
       } catch (error) {
         reject(spawnError(error));
         return;
@@ -316,7 +272,7 @@ function createLocalCamera({
               : new CameraError("START_FAILED", `FFmpeg başlatılamadı (${reason})`),
           );
         } else if (!current.expectedExit && run === current && desired && !closed) {
-          if (now() - current.startedAt > 30_000) retryDelay = 2000;
+          if (now() - current.startedAt > 30_000) retryDelay = retryBaseMs;
           lastError = { code: "STREAM_STOPPED", message: `FFmpeg durdu (${reason})` };
           state = "restarting";
           logger.error(LOG, `Yayın durdu (${reason}) — ${retryDelay / 1000} sn sonra yeniden denenecek.`);
@@ -391,26 +347,22 @@ function createLocalCamera({
     if (isRetry) stats.restarts++;
     try {
       if (configError) throw new CameraError("CAMERA_CONFIG_INVALID", configError);
-      if (source === "usb" && settings.device !== "testsrc") {
-        if (!deviceExists(settings.device)) {
-          throw new CameraError("CAMERA_NOT_FOUND", `${settings.device} bulunamadı.`);
-        }
-        const { holders } = await findHolders(settings.device);
-        if (holders.length) {
-          throw new CameraError("CAMERA_BUSY", `${settings.device} başka bir süreç tarafından kullanılıyor.`, { holders });
-        }
-      }
+      // Kaynağa özgü hazırlık: USB aygıtı / Wi-Fi adaptörü, kamera ağı, yol ve erişilebilirlik.
+      await cameraSource.prepare();
       await launch(await ensureSocket());
       state = "running";
       lastError = null;
       logger.log(
         LOG,
-        source === "rtsp"
-          ? `Yayın başladı (${describeSource()} -> libx264, ${settings.bitrateKbps} kbps; çözünürlük kameradan).`
-          : `Yayın başladı (${describeSource()} -> libx264, ${settings.width}x${settings.height} @ ${settings.fps} fps, ${settings.bitrateKbps} kbps).`,
+        cameraSource.type === "usb"
+          ? `Yayın başladı (${cameraSource.describe()} -> libx264, ${settings.width}x${settings.height} @ ${settings.fps} fps, ${settings.bitrateKbps} kbps).`
+          : `Yayın başladı (${cameraSource.describe()} -> libx264, ${settings.bitrateKbps} kbps; çözünürlük kameradan).`,
       );
     } catch (error) {
+      const previousCode = lastError?.code;
       lastError = { code: error.code ?? "START_FAILED", message: error.message, ...(error.details ? { details: error.details } : {}) };
+      // Yeniden denemelerde aynı hata tekrar tekrar loglanmaz (kamera kapalıyken log seli yok).
+      if (isRetry && previousCode !== lastError.code) logger.error(LOG, `${error.message} — yeniden denenecek.`);
       const permanent = ["FFMPEG_NOT_FOUND", "SHUTTING_DOWN", "START_ABORTED", "CAMERA_CONFIG_INVALID"].includes(error.code);
       if (desired && !permanent) {
         state = "restarting";
@@ -428,7 +380,7 @@ function createLocalCamera({
     return serialize(() => {
       if (desired && state === "running" && run && !run.exited) return status();
       desired = true;
-      retryDelay = 2000;
+      retryDelay = retryBaseMs;
       return doStart().then(status);
     });
   }
@@ -460,11 +412,12 @@ function createLocalCamera({
     const t = now();
     const recent = frameTimes.filter((ft) => t - ft <= 2000);
     const fps = recent.length >= 2 ? (recent.length - 1) / ((recent.at(-1) - recent[0]) / 1000) : 0;
-    // Aygıt yolu ve RTSP URL'si (kimlik bilgisi içerebilir) durum yanıtına konmaz.
+    // Aygıt yolu ve RTSP URL'si (kimlik bilgisi içerebilir) ayarlarda yer almaz.
     const { device: _device, rtspUrl: _rtspUrl, source: _source, ...publicSettings } = settings;
     return {
       state,
-      source,
+      source: cameraSource.type,
+      camera: cameraSource.status(),
       streaming: state === "running" && Boolean(run && !run.exited),
       encoder: "libx264",
       pid: run && !run.exited ? (run.child.pid ?? null) : null,
@@ -522,6 +475,7 @@ function createLocalCamera({
 
   return {
     track,
+    cameraSource,
     start,
     stop,
     updateSettings,
@@ -537,10 +491,8 @@ module.exports = {
   createLocalCamera,
   ffmpegArgs,
   validateSettings,
-  checkSource,
   redactCredentials,
   CameraError,
   FFMPEG_MARKER,
   RESOLUTIONS,
-  CAMERA_SOURCES,
 };

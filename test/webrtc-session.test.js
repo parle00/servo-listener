@@ -333,3 +333,19 @@ test("REMOTE ICE kurulamazsa anlaşılır hata kodu (TURN yok)", async () => {
   await link.pc.close();
   await session.shutdown();
 });
+
+test("teklif SDP'sinden istenmeyen yerel adreslerin adayları çıkarılır (kamera Wi-Fi adaptörü)", () => {
+  const { withoutCandidates } = require("../services/webrtc-session");
+  const sdp = [
+    "v=0",
+    "a=candidate:1 1 udp 2122317823 192.168.1.100 50000 typ host",
+    "a=candidate:2 1 udp 2122317823 10.0.0.5 50001 typ host",
+    "a=candidate:3 1 udp 1686052607 85.1.2.3 50001 typ srflx raddr 10.0.0.5 rport 50001",
+    "",
+  ].join("\r\n");
+  const out = withoutCandidates(sdp, ["192.168.1.100"]);
+  assert.ok(!out.includes("192.168.1.100"));
+  assert.ok(out.includes("10.0.0.5 50001 typ host"));
+  assert.ok(out.includes("typ srflx"));
+  assert.equal(withoutCandidates(sdp, []), sdp);
+});

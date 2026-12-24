@@ -14,6 +14,7 @@ const { createWebrtcSession } = require("./webrtc-session");
 const { createWebrtcHub } = require("./webrtc-hub.service");
 const { createLocalApi } = require("./local-api.service");
 const { resolveApiHost, addressOnInterface } = require("./ap-network");
+const { findCameraInterface, interfaceAddresses } = require("./camera-source");
 const protocol = require("./protocol");
 
 const pkg = require("../package.json");
@@ -37,13 +38,19 @@ function createApp(config, overrides = {}) {
     overrides.localCamera ??
     createLocalCamera({
       settings: config.camera.local,
-      device: config.camera.device,
-      source: config.camera.source,
-      rtspUrl: config.camera.rtspUrl,
+      cameraConfig: config.camera,
       ffmpegPath: config.camera.ffmpegPath,
       logger,
       ...(overrides.localCameraOptions ?? {}),
     });
+
+  // Kamera Wi-Fi adaptörünün o anki adresleri (tanımlıysa; CAMERA_TYPE=usb iken de
+  // adaptör bağlı olabilir). REMOTE ICE adaylarından dışlanır.
+  const wifi = config.camera.wifi ?? {};
+  const cameraNetworkAddresses = () =>
+    wifi.mac || wifi.interfaceName
+      ? interfaceAddresses(findCameraInterface(wifi, overrides.listInterfaces), overrides.networkInterfaces)
+      : [];
 
   let state = "IDLE";
   let stateChangedAt = new Date().toISOString();
@@ -55,6 +62,8 @@ function createApp(config, overrides = {}) {
   };
 
   const remoteWebrtc = config.remoteWebrtc;
+  // Testler: oturum ayarları (ör. REMOTE'ta STUN'suz loopback); kamera dışlama filtresi korunur.
+  const { remote: remoteOverrides = {}, ...sessionOverrides } = overrides.sessionOptions ?? {};
   const session = createWebrtcSession({
     pairingKey: config.local.pairingKey,
     deviceId: config.device.id,
@@ -78,8 +87,22 @@ function createApp(config, overrides = {}) {
         };
       },
     },
-    remote: { iceServers: remoteWebrtc.iceServers },
-    ...(overrides.sessionOptions ?? {}),
+    ...sessionOverrides,
+    remote: {
+      iceServers: remoteWebrtc.iceServers,
+      ...remoteOverrides,
+      // Kamera Wi-Fi adaptörü (yalnızca kamera ağı) ICE yolu olarak kullanılmaz;
+      // internet ve P2P bağlantı mevcut arayüzlerden kurulur: adresleri teklifte
+      // aday olarak bildirilmez ve cihaz bu adreslerden bağlantı denemesi yapmaz.
+      excludeLocalAddresses: cameraNetworkAddresses,
+      iceOptions: () => {
+        const excluded = cameraNetworkAddresses();
+        const base = typeof remoteOverrides.iceOptions === "function" ? remoteOverrides.iceOptions() : (remoteOverrides.iceOptions ?? {});
+        return excluded.length
+          ? { ...base, iceFilterCandidatePair: (pair) => !excluded.includes(pair.localCandidate?.host) }
+          : base;
+      },
+    },
   });
 
   const hub = createWebrtcHub({

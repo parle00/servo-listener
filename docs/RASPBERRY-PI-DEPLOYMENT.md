@@ -182,7 +182,11 @@ Notlar:
 
 ## 11. Kamera ayarları
 
-**Kamera kaynağı (USB ya da Wi-Fi/RTSP).** `.env`'de seçilir ve servis yeniden başlatılınca geçerli olur; otomatik geçiş yoktur. LOCAL ve REMOTE oturumları aynı kaynağı kullanır.
+**Kamera kaynağı (USB ya da Wi-Fi).** `CAMERA_TYPE=usb` (varsayılan) ya da `CAMERA_TYPE=wifi`. `.env`'de seçilir ve servis yeniden başlatılınca geçerli olur; otomatik geçiş yoktur. LOCAL ve REMOTE oturumları aynı kaynağı kullanır.
+
+Ayrı USB Wi-Fi adaptörüyle CORBY CX034 kurulumu (NetworkManager profili, doğrulama, geri alma): **[WIFI-CAMERA.md](WIFI-CAMERA.md)**.
+
+Eski RTSP seçimi (`CAMERA_TYPE` yoksa) aşağıdaki gibi çalışmaya devam eder:
 
 ```bash
 # Wi-Fi kamera (RTSP/UDP, 640x352 MJPEG):

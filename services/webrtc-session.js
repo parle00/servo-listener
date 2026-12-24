@@ -57,6 +57,15 @@ class SessionError extends Error {
   }
 }
 
+// SDP'den verilen adreslere ait ICE aday satırlarını çıkarır.
+function withoutCandidates(sdp, addresses) {
+  if (!addresses.length) return sdp;
+  return sdp
+    .split("\r\n")
+    .filter((line) => !(line.startsWith("a=candidate:") && addresses.includes(line.split(" ")[4])))
+    .join("\r\n");
+}
+
 function normalizeIp(ip) {
   if (typeof ip !== "string") return "";
   return ip.startsWith("::ffff:") ? ip.slice(7) : ip;
@@ -262,7 +271,9 @@ function createWebrtcSession({
       }
       if (active !== session) throw new SessionError("SESSION_ENDED", 409, "Oturum başlatılırken sona erdi.");
 
-      const sdp = pc.localDescription.sdp;
+      // İstenmeyen yerel adresler (ör. yalnızca kamera ağına bağlı Wi-Fi adaptörü)
+      // teklif SDP'sinde aday olarak bildirilmez; imza bu SDP üzerinden hesaplanır.
+      const sdp = withoutCandidates(pc.localDescription.sdp, transport.excludeLocalAddresses?.() ?? []);
       session.state = "offered";
       return {
         sessionId,
@@ -509,4 +520,4 @@ function createWebrtcSession({
   };
 }
 
-module.exports = { createWebrtcSession, SessionError, normalizeIp, parseMessage, peerKey };
+module.exports = { createWebrtcSession, SessionError, normalizeIp, parseMessage, peerKey, withoutCandidates };

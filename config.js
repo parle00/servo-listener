@@ -144,11 +144,22 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
 
     camera: {
       // LOCAL ve REMOTE oturumları aynı kamera servisini kullanır (aynı anda tek oturum).
-      // Kamera kaynağı: usb (varsayılan, USB/V4L2) | rtsp (Wi-Fi kamera, LOCAL_CAMERA_RTSP_URL).
-      // Geçersiz değer olduğu gibi aktarılır; kamera servisi anlaşılır bir hatayla başlamaz.
+      // Kamera tipi: usb (varsayılan, USB/V4L2) | wifi (ayrı USB Wi-Fi adaptörü üzerinden
+      // Wi-Fi kamera). Boşsa eski LOCAL_CAMERA_SOURCE (usb | rtsp) geçerlidir. Geçersiz değer
+      // olduğu gibi aktarılır; kamera servisi anlaşılır bir hatayla başlamaz (otomatik geçiş yok).
+      type: String(env.CAMERA_TYPE ?? "").trim().toLowerCase(),
       source: String(env.LOCAL_CAMERA_SOURCE ?? "").trim().toLowerCase() || "usb",
       rtspUrl: String(env.LOCAL_CAMERA_RTSP_URL ?? "").trim(),
-      device: env.CAMERA_DEVICE || "/dev/video0",
+      device: (env.USB_CAMERA_DEVICE || env.CAMERA_DEVICE || "/dev/video0").trim(),
+      // Wi-Fi kamera: adaptör, kamera adresi ve protokol yalnızca .env'den gelir (kodda sabit yok).
+      wifi: {
+        interfaceName: (env.WIFI_CAMERA_INTERFACE || "").trim() || undefined,
+        mac: (env.WIFI_CAMERA_MAC || "").trim().toLowerCase() || undefined,
+        host: (env.WIFI_CAMERA_HOST || "").trim() || undefined,
+        protocol: (env.WIFI_CAMERA_PROTOCOL || "corby").trim().toLowerCase(),
+        reconnectIntervalMs: int(env.WIFI_CAMERA_RECONNECT_INTERVAL_MS, 3000, 500, 60_000),
+        connectionTimeoutMs: int(env.WIFI_CAMERA_CONNECTION_TIMEOUT_MS, 5000, 500, 60_000),
+      },
       ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
       local: {
         width: int(env.LOCAL_CAMERA_WIDTH, 640, 160, 1920),
