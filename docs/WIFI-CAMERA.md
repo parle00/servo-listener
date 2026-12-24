@@ -111,6 +111,10 @@ WIFI_CAMERA_HOST=192.168.1.1
 WIFI_CAMERA_PROTOCOL=corby
 WIFI_CAMERA_RECONNECT_INTERVAL_MS=3000
 WIFI_CAMERA_CONNECTION_TIMEOUT_MS=5000
+WIFI_CAMERA_LOW_LATENCY=true
+WIFI_CAMERA_MAX_DELAY_US=0
+WIFI_CAMERA_RESET_PTS=true
+WIFI_CAMERA_PTS_FPS=30
 ```
 
 ```bash
@@ -121,6 +125,54 @@ pm2 logs servo-listener --lines 30 --nostream | grep Kamera
 ```
 
 USB kameraya dönmek için `CAMERA_TYPE=usb` yazın (ya da satırı silin) ve servisi yeniden başlatın. Otomatik USB/Wi-Fi geçişi yoktur.
+
+### CORBY düşük gecikme ayarları
+
+Yalnızca `CAMERA_TYPE=wifi` ve `WIFI_CAMERA_PROTOCOL=corby` iken uygulanır. USB kamera, `LOCAL_CAMERA_SOURCE=rtsp` ve `WIFI_CAMERA_PROTOCOL=rtsp` değişmez.
+
+| Ayar | FFmpeg etkisi |
+|---|---|
+| `WIFI_CAMERA_LOW_LATENCY=true` | Girişe `-max_delay <WIFI_CAMERA_MAX_DELAY_US>` eklenir. RTSP/UDP'de geç ya da sırasız gelen RTP paketleri beklenmez (FFmpeg varsayılanı 100 ms). `-fflags nobuffer -flags low_delay` zaten her RTSP girişinde vardır |
+| `WIFI_CAMERA_RESET_PTS=true` | `-vf setpts=N/(<PTS_FPS>*TB)`: kameranın zaman damgaları yok sayılır, her kare sırayla 1/PTS_FPS aralıklı damgalanır |
+| `WIFI_CAMERA_RESET_PTS=wallclock` | Girişe `-use_wallclock_as_timestamps 1` eklenir, filtre eklenmez: her kare Pi'ye geliş zamanıyla damgalanır |
+| `WIFI_CAMERA_RESET_PTS=false` | Kameranın zaman damgası (önceki davranış) |
+
+Varsayılanlarla oluşan komut (çıkış kısmı USB ile aynıdır):
+
+```
+ffmpeg -hide_banner -loglevel error -nostats -nostdin \
+  -rtsp_transport udp -fflags nobuffer -flags low_delay -max_delay 0 \
+  -i rtsp://192.168.1.1:7070/webcam \
+  -an -vf "setpts=N/(30*TB)" -fps_mode passthrough -pix_fmt yuv420p \
+  -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -bf 0 -sc_threshold 0 \
+  -forced-idr 1 -x264-params repeat-headers=1 -b:v 1500k -maxrate 1500k -bufsize 375k \
+  -g 30 -force_key_frames "expr:gte(t,n_forced*1)" -metadata title=rascal-local-camera \
+  -f rtp -payload_type 96 "rtp://127.0.0.1:<port>?pkt_size=1200&rtcpport=<port>"
+```
+
+Filtre zinciri birleştirilir: ileride başka bir video filtresi eklenirse tek `-vf` içinde `,` ile sıralanır. `-fps_mode passthrough` korunduğu için kare kopyalanmaz ya da atılmaz. ffplay'e özgü `-framedrop` FFmpeg'e eklenmez.
+
+**Sabit 30 fps damgalamanın bilinen yan etkileri** (kamera ~20–22 fps verdiği için):
+
+- **RTP zaman damgası gerçek zamandan yavaş ilerler.** Mac'te 21 fps canlı kaynakla yapılan ölçümde RTP saati gerçek zamanın ~0,71–0,75 katı ilerledi (dakikada ~15–17 sn fark). ffplay görüntüyü zaman damgasına göre değil geldiği anda gösterdiği için (`-framedrop`, `nobuffer`) bu fark ffplay'de görünmez. WebRTC alıcısının jitter buffer'ı ise RTP zaman damgası ile varış zamanını karşılaştırır: tarayıcılar bu farkı genelde kareyi hemen göstererek telafi eder, ama alıcıya göre davranış değişebilir (gecikme birikmesi ya da takılma). **Pi + gerçek istemcide doğrulanmadı.**
+- **Anahtar kare aralığı uzar.** `-force_key_frames expr:gte(t,n_forced*1)` zaman damgasına göre çalışır; 21 fps'te 1 sn'lik damga aralığı gerçekte ~1,43 sn olur. Paket kaybından sonra toparlanma biraz gecikebilir.
+- **Etkin bit hızı düşer.** Kodlayıcı 30 fps varsayıp kare başına 1500k/30 bit ayırır; 21 fps'te gerçek bit hızı ~1050 kbps civarında kalır.
+
+Uzun süreli gecikme birikmesi görülürse önce `WIFI_CAMERA_RESET_PTS=wallclock` deneyin: kamera zaman damgalarını yine yok sayar ama geliş zamanını kullandığı için RTP saati gerçek zamanla aynı hızda ilerler (Mac ölçümü ~1,0×, kayma yok); bit hızı ve anahtar kare aralığı da gerçek zamana göre çalışır. Varış zamanındaki Wi-Fi titreşimi zaman damgasına yansır.
+
+**Pi'de doğrulama (A/B):**
+
+```bash
+pm2 restart servo-listener --update-env
+ps -o args= -C ffmpeg | grep rascal-local-camera   # -max_delay 0 ve -vf setpts=... görünmeli
+```
+
+1. Telefon ekranında milisaniyeli bir kronometre açıp kameraya gösterin; istemci ekranıyla birlikte fotoğraflayarak ekrandan ekrana gecikmeyi ölçün.
+2. `tools/viewer.html` (ya da `chrome://webrtc-internals`) ile `jitterBufferDelay / jitterBufferEmittedCount`, `framesPerSecond`, `framesDropped` ve `freezeCount` değerlerini en az 10 dakika izleyin. Gecikme zamanla artıyor mu bakın.
+3. Aynı ölçümü `WIFI_CAMERA_RESET_PTS=wallclock` ve `WIFI_CAMERA_RESET_PTS=false` ile tekrarlayın (her değişiklikte `pm2 restart servo-listener --update-env`).
+4. `WIFI_CAMERA_LOW_LATENCY=false` ile karşılaştırıp `-max_delay 0`'ın sırasız paket kaynaklı bozulma (gri/yırtık kare) üretip üretmediğine bakın. Bozulma varsa `WIFI_CAMERA_MAX_DELAY_US=20000` gibi küçük bir değer deneyin.
+
+**Geri alma:** `.env` içinde `WIFI_CAMERA_LOW_LATENCY=false` ve `WIFI_CAMERA_RESET_PTS=false` yazıp `pm2 restart servo-listener --update-env`. Komut bu değişiklik öncesiyle birebir aynı olur.
 
 ## 6. Hata durumlarında davranış
 
@@ -135,7 +187,7 @@ USB kameraya dönmek için `CAMERA_TYPE=usb` yazın (ya da satırı silin) ve se
 | Oturum yoksa | FFmpeg çalışmaz, kamera denetimi yapılmaz |
 
 - **Süreç yönetimi:** aynı anda en fazla bir FFmpeg süreci çalışır; durdurma ve kapanışta SIGTERM, ardından SIGKILL uygulanır. Hata durumu `camera.lastError` alanında görünür; aynı hata tekrar tekrar loglanmaz.
-- **Düşük gecikme:** `-fflags nobuffer -flags low_delay`, kare kopyalama yok (`-fps_mode passthrough`), B-kare ve lookahead yok. Kamera MJPEG verdiği için mevcut libx264 kodlaması kullanılır. Uyumlu H.264 veren bir kamera eklenirse yeniden kodlamasız kopyalama ayrıca doğrulanarak eklenmelidir.
+- **Düşük gecikme:** `-fflags nobuffer -flags low_delay` (CORBY'de ayrıca `-max_delay` ve zaman damgası ayarları, bkz. [CORBY düşük gecikme ayarları](#corby-düşük-gecikme-ayarları)), kare kopyalama yok (`-fps_mode passthrough`), B-kare ve lookahead yok. Kamera MJPEG verdiği için mevcut libx264 kodlaması kullanılır. Uyumlu H.264 veren bir kamera eklenirse yeniden kodlamasız kopyalama ayrıca doğrulanarak eklenmelidir.
 
 ## 7. Geri alma
 

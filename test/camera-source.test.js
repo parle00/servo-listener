@@ -100,6 +100,10 @@ test("Wi-Fi yapılandırması .env'den; SSID/arayüz/MAC/IP için kodda varsayı
     protocol: "corby",
     reconnectIntervalMs: 3000,
     connectionTimeoutMs: 5000,
+    lowLatency: true,
+    resetPts: "true",
+    ptsFps: 30,
+    maxDelayUs: 0,
   });
   const empty = load({ CAMERA_TYPE: "wifi" }).camera.wifi;
   assert.equal(empty.interfaceName, undefined);
@@ -125,15 +129,83 @@ test("hatalı yapılandırma anlaşılır hata verir (otomatik geçiş yok)", ()
 
 test("CORBY girişi: RTSP/UDP rtsp://<host>:7070/webcam, V4L2 seçeneği yok, MJPEG -> mevcut libx264 zinciri", () => {
   const source = createWifiCameraSource(WIFI);
-  const args = ffmpegArgs(SETTINGS, 40000, source.inputArgs(SETTINGS));
+  const args = ffmpegArgs(SETTINGS, 40000, source.inputArgs(SETTINGS), source.videoFilters());
   const joined = args.join(" ");
-  assert.match(joined, /-rtsp_transport udp -fflags nobuffer -flags low_delay -i rtsp:\/\/192\.168\.1\.1:7070\/webcam -an/);
+  assert.match(joined, /-rtsp_transport udp -fflags nobuffer -flags low_delay -max_delay 0 -i rtsp:\/\/192\.168\.1\.1:7070\/webcam -an -vf setpts=N\/\(30\*TB\) -fps_mode passthrough/);
   for (const v4l2Only of ["-f v4l2", "-input_format", "-framerate", "-video_size", "/dev/video"]) {
     assert.ok(!joined.includes(v4l2Only), v4l2Only);
   }
   const usb = ffmpegArgs({ ...SETTINGS, device: "/dev/video0" }, 40000);
-  assert.deepEqual(args.slice(args.indexOf("-an")), usb.slice(usb.indexOf("-an")), "FFmpeg -> H.264 -> RTP çıkışı aynı");
+  assert.deepEqual(args.slice(args.indexOf("-fps_mode")), usb.slice(usb.indexOf("-fps_mode")), "FFmpeg -> H.264 -> RTP çıkışı aynı");
   assert.match(source.describe(), /^Wi-Fi corby rtsp:\/\/192\.168\.1\.1:7070\/webcam$/);
+});
+
+test("CORBY düşük gecikme: .env ile yönetilir, kapatılınca eski davranış, genel RTSP ve USB etkilenmez", () => {
+  const args = (wifi, extra = {}) => {
+    const source = createWifiCameraSource({ ...WIFI, ...wifi });
+    return ffmpegArgs({ ...SETTINGS, ...extra }, 40000, source.inputArgs(SETTINGS), source.videoFilters?.() ?? []).join(" ");
+  };
+  // Varsayılan (true / true / 30 / 0)
+  assert.match(args({}), /-flags low_delay -max_delay 0 -i rtsp:\S+ -an -vf setpts=N\/\(30\*TB\) -fps_mode passthrough/);
+  // Ayarlanabilir değerler
+  assert.match(args({ ptsFps: 25, maxDelayUs: 50000 }), /-max_delay 50000 -i .* -vf setpts=N\/\(25\*TB\)/);
+  // Kapalı: önceki CORBY argümanları (filtre yok, -max_delay yok)
+  const off = args({ lowLatency: false, resetPts: "false" });
+  assert.match(off, /-rtsp_transport udp -fflags nobuffer -flags low_delay -i rtsp:\S+ -an -fps_mode passthrough/);
+  assert.ok(!off.includes("-max_delay") && !off.includes("-vf") && !off.includes("setpts"));
+  // Ayrı ayrı açılıp kapanır
+  assert.ok(!args({ lowLatency: false }).includes("-max_delay") && args({ lowLatency: false }).includes("setpts"));
+  assert.ok(args({ resetPts: "false" }).includes("-max_delay 0") && !args({ resetPts: "false" }).includes("-vf"));
+  // Gerçek zamanlı alternatif: girişte geliş zamanı, filtre yok (sabit 30 fps kayması olmaz)
+  const wall = args({ resetPts: "wallclock" });
+  assert.match(wall, /-max_delay 0 -use_wallclock_as_timestamps 1 -i /);
+  assert.ok(!wall.includes("setpts"));
+  // ffplay'e özel -framedrop ve kare kopyalama yok
+  for (const out of [args({}), wall]) {
+    assert.ok(!out.includes("-framedrop"));
+    assert.ok(!/ -r \d|fps=|-fps_mode cfr/.test(out), "kare kopyalama/yeniden zamanlama yok");
+  }
+  // Genel RTSP (WIFI_CAMERA_PROTOCOL=rtsp) ve USB değişmez
+  const rtsp = createWifiCameraSource({ ...WIFI, protocol: "rtsp", rtspUrl: "rtsp://10.0.0.9:554/x" });
+  assert.deepEqual(rtsp.videoFilters(), []);
+  assert.deepEqual(rtsp.inputArgs(SETTINGS), ["-rtsp_transport", "udp", "-fflags", "nobuffer", "-flags", "low_delay", "-i", "rtsp://10.0.0.9:554/x"]);
+  const usb = ffmpegArgs({ ...SETTINGS, device: "/dev/video0" }, 40000).join(" ");
+  assert.ok(!usb.includes("-vf") && !usb.includes("-max_delay"));
+  // Durum yanıtında ayarlar görünür
+  assert.deepEqual(createWifiCameraSource(WIFI).status().timing, { lowLatency: true, resetPts: "fps", ptsFps: 30, maxDelayUs: 0 });
+});
+
+test("CORBY düşük gecikme .env değerleri: okuma, sınırlar ve geçersiz değer", () => {
+  const wifi = (env) => load({ CAMERA_TYPE: "wifi", ...env }).camera.wifi;
+  assert.deepEqual(
+    (({ lowLatency, resetPts, ptsFps, maxDelayUs }) => ({ lowLatency, resetPts, ptsFps, maxDelayUs }))(
+      wifi({ WIFI_CAMERA_LOW_LATENCY: "false", WIFI_CAMERA_RESET_PTS: "Wallclock", WIFI_CAMERA_PTS_FPS: "25", WIFI_CAMERA_MAX_DELAY_US: "100000" }),
+    ),
+    { lowLatency: false, resetPts: "wallclock", ptsFps: 25, maxDelayUs: 100000 },
+  );
+  assert.equal(wifi({ WIFI_CAMERA_PTS_FPS: "0" }).ptsFps, 30, "sınır dışı -> varsayılan");
+  assert.equal(wifi({ WIFI_CAMERA_MAX_DELAY_US: "-5" }).maxDelayUs, 0);
+  const bad = createCameraSource({ type: "wifi", wifi: { ...WIFI, resetPts: "maybe" } });
+  assert.match(bad.configError, /WIFI_CAMERA_RESET_PTS geçersiz: "maybe". Geçerli değerler: true, false, wallclock/);
+});
+
+test("video filtreleri mevcut zincirle birleştirilir, üzerine yazılmaz", () => {
+  const { videoFilterArgs } = require("../services/local-camera");
+  assert.deepEqual(videoFilterArgs([], []), []);
+  assert.deepEqual(videoFilterArgs([], ["setpts=N/(30*TB)"]), ["-vf", "setpts=N/(30*TB)"]);
+  assert.deepEqual(videoFilterArgs(["scale=640:-2"], ["setpts=N/(30*TB)"]), ["-vf", "scale=640:-2,setpts=N/(30*TB)"]);
+  const args = ffmpegArgs(SETTINGS, 40000, createWifiCameraSource(WIFI).inputArgs(SETTINGS), ["setpts=N/(30*TB)"]);
+  assert.equal(args.filter((a) => a === "-vf").length, 1, "tek -vf");
+});
+
+test("kamera servisi CORBY filtresini FFmpeg'e geçirir", async () => {
+  const network = fakeNetwork();
+  const { camera, spawn } = makeWifiCamera(network);
+  await camera.start();
+  const args = spawn.children[0].args.join(" ");
+  assert.match(args, /-max_delay 0 -i rtsp:\/\/192\.168\.1\.1:7070\/webcam -an -vf setpts=N\/\(30\*TB\)/);
+  assert.equal(camera.status().camera.timing.resetPts, "fps");
+  await camera.shutdown();
 });
 
 test("adaptör MAC ile bulunur: arayüz adı değişse de", () => {

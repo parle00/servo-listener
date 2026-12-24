@@ -7,6 +7,7 @@
 //   configError              yapılandırma hatası (varsa kamera hiç başlamaz)
 //   prepare()                FFmpeg'ten önce hazırlık denetimi; hazır değilse CameraError
 //   inputArgs(settings)      FFmpeg giriş argümanları (-i dahil)
+//   videoFilters()           (isteğe bağlı) kaynağa özgü video filtreleri; mevcut zincire eklenir
 //   retryBaseMs              hazır değilken ilk yeniden deneme aralığı (sonra katlanarak artar)
 //   status()                 kaynağa özgü durum (gizli bilgi içermez)
 //
@@ -62,8 +63,27 @@ function rtspUrlError(url, envName) {
 }
 
 // RTSP girişi: yalnızca genel düşük gecikme seçenekleri; V4L2 seçeneği yok.
-function rtspInputArgs(url, rtspTransport = "udp") {
-  return ["-rtsp_transport", rtspTransport, "-fflags", "nobuffer", "-flags", "low_delay", "-i", url];
+// extra: -i'den önce eklenecek giriş seçenekleri (ör. -max_delay).
+function rtspInputArgs(url, rtspTransport = "udp", extra = []) {
+  return ["-rtsp_transport", rtspTransport, "-fflags", "nobuffer", "-flags", "low_delay", ...extra, "-i", url];
+}
+
+const RESET_PTS_VALUES = { true: "fps", 1: "fps", yes: "fps", on: "fps", false: "off", 0: "off", no: "off", off: "off", wallclock: "wallclock" };
+
+// CORBY düşük gecikme ayarları -> { input: [...], filters: [...] }.
+//   lowLatency: RTSP yeniden sıralama tamponu kapalı (-max_delay, varsayılan 0 µs).
+//   resetPts "fps": setpts=N/(ptsFps*TB) — kamera zaman damgaları yerine kare sırasına göre
+//     sabit aralık. Kamera ptsFps'ten yavaşsa RTP zamanı gerçek zamanın gerisinde kalır
+//     (21 fps / 30: dakikada ~15 sn); WebRTC alıcısında cihazda doğrulanmalı.
+//   resetPts "wallclock": -use_wallclock_as_timestamps 1 — karenin geliş zamanı; kayma yok.
+function corbyTiming({ lowLatency = true, resetPts = "fps", ptsFps = 30, maxDelayUs = 0 } = {}) {
+  return {
+    input: [
+      ...(lowLatency ? ["-max_delay", String(maxDelayUs)] : []),
+      ...(resetPts === "wallclock" ? ["-use_wallclock_as_timestamps", "1"] : []),
+    ],
+    filters: resetPts === "fps" ? [`setpts=N/(${ptsFps}*TB)`] : [],
+  };
 }
 
 // USB/V4L2 girişi (davranış değişmedi). device === "testsrc": kamerasız test deseni.
@@ -193,6 +213,10 @@ function createWifiCameraSource({
   rtspUrl,
   reconnectIntervalMs = 3000,
   connectionTimeoutMs = 5000,
+  lowLatency = true,
+  resetPts = "true",
+  ptsFps = 30,
+  maxDelayUs = 0,
   listInterfaces = listInterfacesDefault,
   networkInterfaces = os.networkInterfaces,
   probe = tcpProbe,
@@ -208,7 +232,12 @@ function createWifiCameraSource({
     configError = rtspUrlError(rtspUrl, "WIFI_CAMERA_PROTOCOL=rtsp için LOCAL_CAMERA_RTSP_URL");
   } else if (!net.isIP(String(host ?? ""))) {
     configError = "CAMERA_TYPE=wifi için WIFI_CAMERA_HOST (kameranın IP adresi) gerekli.";
+  } else if (!RESET_PTS_VALUES[String(resetPts)]) {
+    configError = `WIFI_CAMERA_RESET_PTS geçersiz: "${resetPts}". Geçerli değerler: true, false, wallclock.`;
   }
+  // Düşük gecikme ayarları yalnızca CORBY için; genel RTSP davranışı değişmez.
+  const timingOptions = { lowLatency, resetPts: RESET_PTS_VALUES[String(resetPts)] ?? "off", ptsFps, maxDelayUs };
+  const timing = protocol === "corby" ? corbyTiming(timingOptions) : { input: [], filters: [] };
 
   const url = protocol === "rtsp" ? rtspUrl : spec && `rtsp://${host}:${spec.port}${spec.path}`;
   let target = { host: null, port: null };
@@ -258,10 +287,16 @@ function createWifiCameraSource({
     retryBaseMs: reconnectIntervalMs,
     describe: () => `Wi-Fi ${protocol} ${redactCredentials(url ?? "")}`,
     prepare,
-    inputArgs: () => rtspInputArgs(url, spec?.rtspTransport ?? "udp"),
+    inputArgs: () => rtspInputArgs(url, spec?.rtspTransport ?? "udp", timing.input),
+    videoFilters: () => timing.filters,
     // ICE'den dışlanacak adresler (REMOTE): kamera arayüzünün o anki adresleri.
     interfaceAddresses: () => interfaceAddresses(findCameraInterface({ interfaceName, mac }, listInterfaces), networkInterfaces),
-    status: () => ({ type: "wifi", protocol, ...state }),
+    status: () => ({
+      type: "wifi",
+      protocol,
+      ...(protocol === "corby" ? { timing: timingOptions } : {}),
+      ...state,
+    }),
   };
 }
 
@@ -308,6 +343,7 @@ module.exports = {
   redactCredentials,
   rtspInputArgs,
   usbInputArgs,
+  corbyTiming,
   routeDevice,
   tcpProbe,
 };

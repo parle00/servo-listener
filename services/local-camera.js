@@ -42,9 +42,20 @@ const RESOLUTIONS = {
 };
 
 
+// Genel video filtre zinciri (şu an boş; çıkış biçimi -pix_fmt ile verilir).
+// Kaynağa özgü filtreler bu zincire eklenir, üzerine yazılmaz.
+const BASE_VIDEO_FILTERS = [];
+
+// Filtre listelerini tek bir -vf zincirinde birleştirir (boşsa -vf eklenmez).
+function videoFilterArgs(...lists) {
+  const chain = lists.flat().filter(Boolean);
+  return chain.length ? ["-vf", chain.join(",")] : [];
+}
+
 // input: kaynağın FFmpeg giriş argümanları (camera-source.js). Verilmezse eski
-// settings.source / settings.device alanlarından türetilir.
-function ffmpegArgs(settings, rtpPort, input) {
+// settings.source / settings.device alanlarından türetilir. filters: kaynağa özgü
+// video filtreleri (ör. CORBY setpts).
+function ffmpegArgs(settings, rtpPort, input, filters = []) {
   const { fps, bitrateKbps, keyframeIntervalMs } = settings;
   const keyframeSec = Math.max(0.1, keyframeIntervalMs / 1000);
   input ??= settings.source === "rtsp" ? rtspInputArgs(settings.rtspUrl) : usbInputArgs(settings);
@@ -53,6 +64,7 @@ function ffmpegArgs(settings, rtpPort, input) {
     "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin",
     ...input,
     "-an",
+    ...videoFilterArgs(BASE_VIDEO_FILTERS, filters),
     "-fps_mode", "passthrough",
     "-pix_fmt", "yuv420p",
     "-c:v", "libx264",
@@ -206,7 +218,8 @@ function createLocalCamera({
     return new Promise((resolve, reject) => {
       let child;
       try {
-        child = spawnImpl(ffmpegPath, ffmpegArgs(settings, port, cameraSource.inputArgs(settings)), {
+        const filters = cameraSource.videoFilters?.(settings) ?? [];
+        child = spawnImpl(ffmpegPath, ffmpegArgs(settings, port, cameraSource.inputArgs(settings), filters), {
           stdio: ["ignore", "ignore", "pipe"],
         });
       } catch (error) {
@@ -490,6 +503,7 @@ function createLocalCamera({
 module.exports = {
   createLocalCamera,
   ffmpegArgs,
+  videoFilterArgs,
   validateSettings,
   redactCredentials,
   CameraError,

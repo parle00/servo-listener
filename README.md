@@ -134,6 +134,10 @@ Adresin `ap0` arayüzünde mevcut olduğu doğrulanır. Adres henüz yoksa (AP g
 | `WIFI_CAMERA_PROTOCOL` | `corby` | `corby`: CORBY CX034, RTSP/UDP MJPEG (`rtsp://<host>:7070/webcam`); `rtsp`: `LOCAL_CAMERA_RTSP_URL` ile genel RTSP |
 | `WIFI_CAMERA_RECONNECT_INTERVAL_MS` | `3000` | Kamera/adaptör hazır değilken ilk yeniden deneme aralığı (katlanarak en fazla 15 sn) |
 | `WIFI_CAMERA_CONNECTION_TIMEOUT_MS` | `5000` | Kameraya bağlantı denetimi zaman aşımı |
+| `WIFI_CAMERA_LOW_LATENCY` | `true` | Yalnızca `corby`: RTSP girişine `-max_delay <WIFI_CAMERA_MAX_DELAY_US>` ekler (RTP yeniden sıralama tamponu) |
+| `WIFI_CAMERA_MAX_DELAY_US` | `0` | `-max_delay` değeri (µs). FFmpeg varsayılanı 100000 |
+| `WIFI_CAMERA_RESET_PTS` | `true` | Yalnızca `corby`: `true` → `-vf setpts=N/(PTS_FPS*TB)`; `wallclock` → `-use_wallclock_as_timestamps 1`; `false` → kamera zaman damgası. Bkz. [docs/WIFI-CAMERA.md](docs/WIFI-CAMERA.md#corby-düşük-gecikme-ayarları) |
+| `WIFI_CAMERA_PTS_FPS` | `30` | `RESET_PTS=true` iken zaman damgası hızı (1–120) |
 | `LOCAL_CAMERA_SOURCE`, `LOCAL_CAMERA_RTSP_URL` | `usb`, — | Eski seçim (`CAMERA_TYPE` yoksa geçerli): `rtsp` ağ denetimi olmadan doğrudan RTSP/UDP adresini okur. URL kimlik bilgileri loglanmaz |
 | `CAMERA_DEVICE` | `/dev/video0` | Eski ad; `USB_CAMERA_DEVICE` önceliklidir |
 | `LOCAL_CAMERA_WIDTH` / `HEIGHT` / `FPS` | `640` / `480` / `30` | Ortak kamera yayını (LOCAL ve REMOTE). `rtsp`'de giriş boyutu/kare hızı kameradandır; FPS yalnızca anahtar kare aralığı hesabında kullanılır. |

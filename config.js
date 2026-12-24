@@ -159,6 +159,11 @@ function loadConfig(env = process.env, { readFile = fs.readFileSync } = {}) {
         protocol: (env.WIFI_CAMERA_PROTOCOL || "corby").trim().toLowerCase(),
         reconnectIntervalMs: int(env.WIFI_CAMERA_RECONNECT_INTERVAL_MS, 3000, 500, 60_000),
         connectionTimeoutMs: int(env.WIFI_CAMERA_CONNECTION_TIMEOUT_MS, 5000, 500, 60_000),
+        // Düşük gecikme (yalnızca WIFI_CAMERA_PROTOCOL=corby): bkz. docs/WIFI-CAMERA.md §6.
+        lowLatency: bool(env.WIFI_CAMERA_LOW_LATENCY, true), // giriş: -max_delay
+        resetPts: (env.WIFI_CAMERA_RESET_PTS ?? "").trim().toLowerCase() || "true", // true | false | wallclock
+        ptsFps: int(env.WIFI_CAMERA_PTS_FPS, 30, 1, 120), // setpts=N/(fps*TB)
+        maxDelayUs: int(env.WIFI_CAMERA_MAX_DELAY_US, 0, 0, 10_000_000),
       },
       ffmpegPath: env.FFMPEG_PATH || "ffmpeg",
       local: {
